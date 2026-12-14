@@ -152,5 +152,13 @@ console.log('— Subscription (자동결제) —');
   check('merchant cancel → cancelled (recurrent expire at Naver)', cancel.body.status === 'cancelled');
 }
 
+console.log('— Demo reset —');
+{
+  const reset = await json('POST', `${SERVICE}/demo/reset`);
+  const after = await state();
+  const mock = await json('GET', `${MOCK}/__mock/state`);
+  check('POST /demo/reset clears our tables and the mock', reset.status === 200 && after.payments.length === 0 && after.subscriptions.length === 0 && mock.body.payments.length === 0, JSON.stringify(reset.body));
+}
+
 console.log(failures ? `\n${failures} check(s) failed` : '\nAll checks passed');
 process.exit(failures ? 1 : 0);
