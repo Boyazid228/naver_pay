@@ -40,6 +40,10 @@ payment-page links work without any manual URL setup.
 3. Wait for the deploy (≈5 min), then open `https://<service>.onrender.com`
    (mock dashboard: `/naver-mock/__mock`).
 
+A plain Render **Web Service** (Docker, no env vars) also works: the image's default command
+starts the mock, the service and, with no `DB_HOST` / `DATABASE_URL`, an embedded Postgres inside
+the container (data is lost on each restart).
+
 Free services sleep after ~15 min without traffic; the first request then takes about a minute.
 Free Render Postgres expires after 30 days.
 

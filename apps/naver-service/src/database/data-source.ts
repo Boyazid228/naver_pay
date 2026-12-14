@@ -11,8 +11,11 @@ type EnvReader = (key: string) => string | undefined;
  * Tables are namespaced per team: `google_*`, `naver_*`; `payments` is shared.
  */
 export function dataSourceOptions(env: EnvReader = (key) => process.env[key]): DataSourceOptions {
+  const url = env('DATABASE_URL');
   return {
     type: 'postgres',
+    // DATABASE_URL (e.g. a hosted Postgres connection string) wins over the DB_* parts.
+    ...(url ? { url } : {}),
     host: env('DB_HOST') ?? 'localhost',
     port: Number(env('DB_PORT') ?? 5433),
     username: env('DB_USER') ?? 'payments',
