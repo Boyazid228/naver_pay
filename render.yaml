@@ -1,0 +1,44 @@
+# Render Blueprint: online demo (shop + mock Naver Pay) on the free plan.
+# Render dashboard → New → Blueprint → pick this repo. See README "Online demo".
+services:
+  - type: web
+    name: naver-pay-demo
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerCommand: sh scripts/start-online-demo.sh
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PAYMENTS_ENV
+        value: sandbox
+      - key: DB_HOST
+        fromDatabase: { name: naver-pay-demo-db, property: host }
+      - key: DB_PORT
+        fromDatabase: { name: naver-pay-demo-db, property: port }
+      - key: DB_USER
+        fromDatabase: { name: naver-pay-demo-db, property: user }
+      - key: DB_PASSWORD
+        fromDatabase: { name: naver-pay-demo-db, property: password }
+      - key: DB_NAME
+        fromDatabase: { name: naver-pay-demo-db, property: database }
+      - key: DB_SYNCHRONIZE
+        value: "true"
+      - key: NAVER_TIMEOUT_MS
+        value: "5000"
+      - key: MOCK_TIMEOUT_MS
+        value: "15000"
+      - key: NAVER_SUBSCRIPTION_SCHEDULER
+        value: "true"
+      - key: NAVER_SUBSCRIPTION_POLL_MS
+        value: "10000"
+      - key: NAVER_SUBSCRIPTION_RETRY_DELAY_MS
+        value: "60000"
+      - key: DEMO_MODE
+        value: "true"
+
+databases:
+  - name: naver-pay-demo-db
+    plan: free
+    databaseName: naver_pay
+    user: payments

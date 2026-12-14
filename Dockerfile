@@ -13,6 +13,7 @@ RUN pnpm install --frozen-lockfile
 COPY tsconfig.base.json tsconfig.json ./
 COPY packages packages
 COPY apps apps
+COPY scripts scripts
 RUN pnpm build
 
 ENV NODE_ENV=production

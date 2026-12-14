@@ -29,6 +29,20 @@ docker compose up --build
 Run `node scripts/smoke.mjs` (Node 20+) against the running stack to check all scenarios
 end to end (24 checks).
 
+## Online demo (Render, free)
+
+`render.yaml` deploys the shop and the mock as **one** web service plus a free Postgres. The mock is
+served under the same URL at `/naver-mock` (`scripts/start-online-demo.sh`), so returnUrl and
+payment-page links work without any manual URL setup.
+
+1. https://dashboard.render.com → sign in with GitHub.
+2. **New → Blueprint** → connect / pick `Boyazid228/naver_pay` → **Apply**.
+3. Wait for the deploy (≈5 min), then open `https://<service>.onrender.com`
+   (mock dashboard: `/naver-mock/__mock`).
+
+Free services sleep after ~15 min without traffic; the first request then takes about a minute.
+Free Render Postgres expires after 30 days.
+
 ### Without Docker for the apps
 
 ```bash
