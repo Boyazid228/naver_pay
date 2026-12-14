@@ -179,6 +179,7 @@ window.act = {
   refund: (id) => {
     const input = $('ra-' + id);
     const amount = input && input.value ? Number(input.value) : undefined;
+    if (input) input.value = '';
     return run(`POST /demo/payments/${id}/refund`, () => api('POST', `/demo/payments/${id}/refund`, amount ? { amount } : {}));
   },
   naver: (id) => run(`GET /demo/payments/${id}/naver (Naver v2.3/list/history)`, () => api('GET', `/demo/payments/${id}/naver`)),
@@ -188,6 +189,21 @@ window.act = {
   charges: (id) => run(`GET /demo/subscriptions/${id}/charges`, () => api('GET', `/demo/subscriptions/${id}/charges`)),
   resume: (url) => (location.href = url),
 };
+
+// Auto-refresh must not wipe what the user is typing (e.g. a partial refund amount):
+// skip unchanged tables, and keep input values and focus when a table is redrawn.
+const lastHtml = {};
+function render(id, html) {
+  if (lastHtml[id] === html) return;
+  lastHtml[id] = html;
+  const el = $(id);
+  const values = {};
+  el.querySelectorAll('input[id]').forEach((i) => { if (i.value) values[i.id] = i.value; });
+  const focused = el.contains(document.activeElement) && document.activeElement.id ? document.activeElement.id : null;
+  el.innerHTML = html;
+  for (const [inputId, value] of Object.entries(values)) { const i = document.getElementById(inputId); if (i) i.value = value; }
+  if (focused) document.getElementById(focused)?.focus();
+}
 
 async function refresh() {
   let state;
@@ -204,7 +220,7 @@ async function refresh() {
     $('mockLink').hidden = false;
   }
 
-  $('payments').innerHTML =
+  render('payments',
     state.payments
       .map((p) => {
         const sub = p.metadata && p.metadata.naverSubscriptionId ? ` <span class="sub">(정기 ${esc(p.metadata.naverSubscriptionPeriod)}회차)</span>` : '';
@@ -220,9 +236,9 @@ async function refresh() {
           <td><span class="st st-${p.status}">${p.status}</span></td><td><code>${esc(p.providerPaymentId)}</code></td>
           <td>${time(p.createdAt)}</td><td><div class="actions">${actions}</div></td></tr>`;
       })
-      .join('') || '<tr><td colspan="7" class="sub">아직 결제가 없습니다.</td></tr>';
+      .join('') || '<tr><td colspan="7" class="sub">아직 결제가 없습니다.</td></tr>');
 
-  $('subs').innerHTML =
+  render('subs',
     state.subscriptions
       .map((s) => {
         const actions = [
@@ -237,7 +253,7 @@ async function refresh() {
           <td>${s.periodsPaid}</td><td>${time(s.nextChargeAt)}</td><td><code>${esc(s.lastError ?? '')}</code></td>
           <td><div class="actions">${actions}</div></td></tr>`;
       })
-      .join('') || '<tr><td colspan="9" class="sub">아직 구독이 없습니다.</td></tr>';
+      .join('') || '<tr><td colspan="9" class="sub">아직 구독이 없습니다.</td></tr>');
 }
 
 refresh();
