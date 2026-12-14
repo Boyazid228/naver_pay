@@ -27,7 +27,9 @@ docker compose up --build
 | http://localhost:4010/__mock | Mock Naver Pay dashboard: payments, registrations, API log, fault injection |
 
 Run `node scripts/smoke.mjs` (Node 20+) against the running stack to check all scenarios
-end to end (24 checks).
+end to end (25 checks). It ends with a demo reset, so the stack is empty afterwards.
+The **🗑 데모 초기화** button on the shop page (`POST /demo/reset`) clears all payments and
+subscriptions and the mock's state.
 
 ## Online demo (Render, free)
 

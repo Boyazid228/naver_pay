@@ -4,7 +4,8 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { PaymentError, ProviderRegistry, isPaymentError, type PaymentResult } from '@payments/core';
 import { Type } from 'class-transformer';
 import { IsInt, IsOptional, IsPositive, IsString, MaxLength } from 'class-validator';
-import { IsNull, Not, type Repository } from 'typeorm';
+import { DataSource, IsNull, Not, type Repository } from 'typeorm';
+import { naverConfigFromEnv } from '@payments/naver';
 import { PaymentEventEntity } from '../payments/payment-event.entity.js';
 import { PaymentEventsService } from '../payments/payment-events.service.js';
 import { PaymentEntity } from '../payments/payment.entity.js';
@@ -45,7 +46,35 @@ export class DemoController {
     private readonly events: PaymentEventsService,
     private readonly subscriptionsService: NaverSubscriptionsService,
     private readonly config: ConfigService,
+    private readonly dataSource: DataSource,
   ) {}
+
+  /**
+   * Start the demo from scratch: empty our tables and, in mock mode, the mock's
+   * in-memory state too. Never available with DEMO_MODE=false (the module isn't loaded).
+   */
+  @Post('reset')
+  @HttpCode(200)
+  async reset() {
+    await this.dataSource.query(
+      'TRUNCATE "naver_subscription_charges", "naver_subscriptions", "payment_events", "payments" RESTART IDENTITY CASCADE',
+    );
+    let mock: 'reset' | 'skipped' | 'failed' = 'skipped';
+    const naver = naverConfigFromEnv();
+    if (this.config.get<string>('NAVER_MOCK') === 'true' && naver.apiBaseUrl) {
+      try {
+        const res = await fetch(`${naver.apiBaseUrl}/__mock/reset`, {
+          method: 'POST',
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(5000),
+        });
+        mock = res.ok ? 'reset' : 'failed';
+      } catch {
+        mock = 'failed';
+      }
+    }
+    return { database: 'cleared', mock };
+  }
 
   /** Everything the demo page shows. */
   @Get('state')

@@ -13,6 +13,7 @@
   .badge { font-size:12px; font-weight:700; border-radius:999px; padding:3px 10px; }
   .mock { background:#fff4e0; color:var(--amber); }
   .real { background:#e6f9ee; color:#028a3e; }
+  #reset { background:#fdeaea; color:var(--red); }
   header a { margin-left:auto; color:var(--blue); font-size:14px; }
   main { max-width:1200px; margin:20px auto; padding:0 16px; display:grid; gap:16px; grid-template-columns:1fr 1fr; }
   .card { background:#fff; border-radius:14px; padding:18px; box-shadow:0 1px 3px rgba(0,0,0,.06); }
@@ -48,6 +49,7 @@
   <span id="mode" class="badge">…</span>
   <span id="api" class="sub" style="margin:0"></span>
   <a id="mockLink" href="#" target="_blank" hidden>Mock Naver Pay 대시보드 ↗</a>
+  <button id="reset" title="결제·구독 내역과 mock 데이터를 모두 삭제합니다">🗑 데모 초기화</button>
 </header>
 
 <main>
@@ -167,6 +169,11 @@ $('subscribe').onclick = () =>
     if (sub.redirectUrl) setTimeout(() => (location.href = sub.redirectUrl), 600);
     return sub;
   });
+
+$('reset').onclick = () => {
+  if (!confirm('데모 데이터를 모두 삭제할까요?\n(결제·구독·정기결제 내역과 mock Naver Pay 데이터)')) return;
+  run('POST /demo/reset', () => api('POST', '/demo/reset'));
+};
 
 window.act = {
   refund: (id) => {
