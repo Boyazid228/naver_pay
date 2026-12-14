@@ -1,5 +1,11 @@
 import type { Fault, LogEntry, MockStore, RecurrentReservation, Reservation } from './store.js';
 
+/**
+ * Public path prefix when the mock is served under another app, e.g. `/naver-mock`
+ * (see apps/naver-service/src/demo/mock-proxy.ts). Empty when it runs on its own port.
+ */
+export const BASE_PATH = (process.env.MOCK_PUBLIC_BASE_PATH ?? '').replace(/\/+$/, '');
+
 const esc = (v: unknown) =>
   String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 const won = (n: number) => `${n.toLocaleString('ko-KR')}원`;
@@ -37,7 +43,7 @@ export function notFoundPage(what: string): string {
 }
 
 export function paymentPage(r: Reservation): string {
-  const action = `/payments/${encodeURIComponent(r.reserveId)}`;
+  const action = `${BASE_PATH}/payments/${encodeURIComponent(r.reserveId)}`;
   const btn = (value: string, label: string, cls = 'ghost small') =>
     `<form method="post" action="${action}"><input type="hidden" name="action" value="${value}"><button class="${cls}">${label}</button></form>`;
   return layout(
@@ -67,7 +73,7 @@ export function paymentPage(r: Reservation): string {
 }
 
 export function recurrentPage(r: RecurrentReservation): string {
-  const action = `/payments/recurrent/${encodeURIComponent(r.reserveId)}`;
+  const action = `${BASE_PATH}/payments/recurrent/${encodeURIComponent(r.reserveId)}`;
   const btn = (value: string, label: string, cls: string) =>
     `<form method="post" action="${action}"><input type="hidden" name="action" value="${value}"><button class="${cls}">${label}</button></form>`;
   return layout(
@@ -95,7 +101,7 @@ const MERCHANT_NAME = 'Mock Shop (테스트 가맹점)';
 export function dashboard(store: MockStore): string {
   const rows = (cells: string[][]) => cells.map((c) => `<tr>${c.map((v) => `<td>${v}</td>`).join('')}</tr>`).join('');
   const form = (action: string, fields: Record<string, string>, label: string, cls = 'ghost small') =>
-    `<form method="post" action="${action}" style="display:inline">${Object.entries(fields)
+    `<form method="post" action="${BASE_PATH}${action}" style="display:inline">${Object.entries(fields)
       .map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`)
       .join('')}<button class="${cls}" style="width:auto;margin:2px">${label}</button></form>`;
 
@@ -107,7 +113,7 @@ export function dashboard(store: MockStore): string {
     'Mock Naver Pay — dashboard',
     `<style>table{width:100%;border-collapse:collapse;font-size:12px}td,th{border-bottom:1px solid var(--line);padding:6px;text-align:left;vertical-align:top}code{font-size:11px}</style>
     <div class="card"><h3>Fault injection (one-shot, applies to the next matching API call)</h3>
-      <form method="post" action="/__mock/faults" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <form method="post" action="${BASE_PATH}/__mock/faults" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
         <select name="type"><option value="timeout">timeout (process, but answer after MOCK_TIMEOUT_MS)</option><option value="http503">HTTP 503</option><option value="maintenance">MaintenanceOngoing</option></select>
         <select name="match"><option value="">any API</option><option value="/v2.2/apply/payment">one-time apply</option><option value="/v1/cancel">cancel</option><option value="/v2/reserve">one-time reserve</option><option value="/recurrent/pay/v3/approval">recurrent charge approval</option><option value="/recurrent/pay/v3/reserve">recurrent charge reserve</option></select>
         <button class="primary small" style="width:auto">Add fault</button>
@@ -150,7 +156,7 @@ export function dashboard(store: MockStore): string {
           esc(l.note ?? ''),
         ]),
       )}</table></div>
-    <p class="note">JSON: <a href="/__mock/state">/__mock/state</a></p>`,
+    <p class="note">JSON: <a href="${BASE_PATH}/__mock/state">/__mock/state</a></p>`,
     true,
   );
 }

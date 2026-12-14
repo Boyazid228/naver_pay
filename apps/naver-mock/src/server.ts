@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { dashboard, notFoundPage, paymentPage, recurrentPage } from './pages.js';
+import { BASE_PATH, dashboard, notFoundPage, paymentPage, recurrentPage } from './pages.js';
 import { MockStore, fail, type ApiResult, type Fault } from './store.js';
 
 export interface MockOptions {
@@ -35,22 +35,28 @@ const ROUTES: Array<{ match: RegExp; handler: Handler }> = [
 ];
 
 export function createMockServer(store: MockStore, options: MockOptions): Server {
-  return createServer((req, res) => {
+  return createServer(createMockHandler(store, options));
+}
+
+/** The mock as a plain Node request handler. */
+export function createMockHandler(store: MockStore, options: MockOptions): (req: IncomingMessage, res: ServerResponse) => void {
+  return (req, res) => {
     handle(store, options, req, res).catch((err) => {
       console.error(err);
       if (!res.headersSent) send(res, 500, { code: 'InternalError', message: String(err) });
     });
-  });
+  };
 }
 
 async function handle(store: MockStore, options: MockOptions, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://mock');
-  const path = url.pathname;
+  // Served under a prefix (MOCK_PUBLIC_BASE_PATH): accept both prefixed and bare paths.
+  const path = BASE_PATH && url.pathname.startsWith(`${BASE_PATH}/`) ? url.pathname.slice(BASE_PATH.length) : url.pathname;
   const raw = await readBody(req);
 
   if (req.method === 'GET' && (path === '/' || path === '/health')) {
     if (path === '/health') return send(res, 200, { status: 'ok' });
-    return redirectTo(res, '/__mock');
+    return redirectTo(res, `${BASE_PATH}/__mock`);
   }
 
   // ---- Naver partner API ----
@@ -95,7 +101,7 @@ async function handle(store: MockStore, options: MockOptions, req: IncomingMessa
   }
   if (req.method === 'POST' && path.startsWith('/__mock/')) {
     const params = parseInput(req, raw);
-    const back = () => (wantsJson(req) ? send(res, 200, { ok: true }) : redirectTo(res, '/__mock'));
+    const back = () => (wantsJson(req) ? send(res, 200, { ok: true }) : redirectTo(res, `${BASE_PATH}/__mock`));
     if (path === '/__mock/reset') {
       store.reset();
       return back();

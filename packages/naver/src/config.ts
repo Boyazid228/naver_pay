@@ -36,6 +36,15 @@ export const NAVER_MOCK_DEFAULT_URL = 'http://localhost:4010';
  * confirms with Naver server-to-server. So there is no `NAVER_WEBHOOK_SECRET`.
  */
 export function naverConfigFromEnv(env: NodeJS.ProcessEnv = process.env): NaverConfig {
+  // The mock accepts any credentials, so they are optional with NAVER_MOCK=true.
+  if (env.NAVER_MOCK === 'true') {
+    env = {
+      NAVER_CLIENT_ID: 'mock-client-id',
+      NAVER_CLIENT_SECRET: 'mock-client-secret',
+      NAVER_CHAIN_ID: 'mock-chain-id',
+      ...Object.fromEntries(Object.entries(env).filter(([, v]) => v)),
+    };
+  }
   const required = ['NAVER_CLIENT_ID', 'NAVER_CLIENT_SECRET', 'NAVER_CHAIN_ID'] as const;
   const missing = required.filter((key) => !env[key]);
   if (missing.length > 0) {
