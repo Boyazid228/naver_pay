@@ -27,6 +27,7 @@ services:
       MOCK_PORT: 4010
       MOCK_TIMEOUT_MS: 15000 # how long an injected "timeout" fault holds the answer
       MOCK_LATENCY_MS: 100
+      MOCK_SHOP_URL: http://localhost:3000/ # dashboard points "reset" to the shop, which resets both
     ports:
       - "4010:4010"
     healthcheck:

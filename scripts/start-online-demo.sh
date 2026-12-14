@@ -10,6 +10,7 @@ PUBLIC_URL="${PUBLIC_URL%/}"
 
 export MOCK_PORT=4010
 export MOCK_PUBLIC_BASE_PATH=/naver-mock
+export MOCK_SHOP_URL="$PUBLIC_URL/"
 export NAVER_MOCK=true
 export NAVER_MOCK_PROXY_URL=http://127.0.0.1:4010
 export NAVER_API_BASE_URL="${NAVER_API_BASE_URL:-http://127.0.0.1:4010}"
