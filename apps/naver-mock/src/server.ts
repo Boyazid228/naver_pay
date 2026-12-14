@@ -213,17 +213,18 @@ async function api(
 }
 
 function send(res: ServerResponse, status: number, body: unknown, idemKey?: string): void {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json; charset=utf-8' };
+  const headers: Record<string, string> = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
   if (idemKey) headers['X-NaverPay-Idempotency-Key'] = idemKey;
   res.writeHead(status, headers).end(JSON.stringify(body));
 }
 
 function html(res: ServerResponse, status: number, body: string): void {
-  res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8' }).end(body);
+  // no-store: the dashboard must never come back from the browser cache (back button) with stale faults.
+  res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }).end(body);
 }
 
 function redirectTo(res: ServerResponse, location: string): void {
-  res.writeHead(302, { Location: location }).end();
+  res.writeHead(302, { Location: location, 'Cache-Control': 'no-store' }).end();
 }
 
 function readBody(req: IncomingMessage): Promise<string> {

@@ -96,6 +96,7 @@ export function recurrentPage(r: RecurrentReservation): string {
   );
 }
 
+const STARTED_AT = new Date().toISOString();
 const MERCHANT_NAME = 'Mock Shop (테스트 가맹점)';
 
 export function dashboard(store: MockStore): string {
@@ -112,6 +113,7 @@ export function dashboard(store: MockStore): string {
   return layout(
     'Mock Naver Pay — dashboard',
     `<style>table{width:100%;border-collapse:collapse;font-size:12px}td,th{border-bottom:1px solid var(--line);padding:6px;text-align:left;vertical-align:top}code{font-size:11px}</style>
+    <div class="card" style="font-size:12px;color:var(--muted)">Mock started ${esc(STARTED_AT)} · page rendered ${esc(new Date().toISOString())} · <a href="${BASE_PATH}/__mock">↻ refresh</a></div>
     <div class="card"><h3>Fault injection (one-shot, applies to the next matching API call)</h3>
       <form method="post" action="${BASE_PATH}/__mock/faults" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
         <select name="type"><option value="timeout">timeout (process, but answer after MOCK_TIMEOUT_MS)</option><option value="http503">HTTP 503</option><option value="maintenance">MaintenanceOngoing</option></select>
