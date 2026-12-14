@@ -1,0 +1,73 @@
+# Whole demo in one command: `docker compose up --build`
+#   http://localhost:3000        demo shop (our Naver Pay service)
+#   http://localhost:4010/__mock mock Naver Pay dashboard (fault injection, API log)
+#
+# Real Naver Pay instead of the mock: see README ("Switching to real Naver Pay").
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: naver_pay
+      POSTGRES_USER: payments
+      POSTGRES_PASSWORD: payments
+    ports:
+      - "${DB_PORT:-5433}:5432" # 5433 so it doesn't clash with a local Postgres
+    volumes:
+      - naver-pay-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U payments -d naver_pay"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  naver-mock:
+    build: .
+    command: ["node", "apps/naver-mock/dist/main.js"]
+    environment:
+      MOCK_PORT: 4010
+      MOCK_TIMEOUT_MS: 15000 # how long an injected "timeout" fault holds the answer
+      MOCK_LATENCY_MS: 100
+    ports:
+      - "4010:4010"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:4010/health || exit 1"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  naver-service:
+    build: .
+    command: ["node", "apps/naver-service/dist/main.js"]
+    depends_on:
+      db:
+        condition: service_healthy
+      naver-mock:
+        condition: service_healthy
+    environment:
+      PORT: 3000
+      PAYMENTS_ENV: ${PAYMENTS_ENV:-sandbox}
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: payments
+      DB_PASSWORD: payments
+      DB_NAME: naver_pay
+      DB_SYNCHRONIZE: "true"
+      NAVER_CLIENT_ID: ${NAVER_CLIENT_ID:-mock-client-id}
+      NAVER_CLIENT_SECRET: ${NAVER_CLIENT_SECRET:-mock-client-secret}
+      NAVER_CHAIN_ID: ${NAVER_CHAIN_ID:-mock-chain-id}
+      NAVER_TIMEOUT_MS: ${NAVER_TIMEOUT_MS:-5000}
+      # Mock by default. For real Naver: NAVER_MOCK=false and both URLs empty (see .env.real.example).
+      NAVER_MOCK: ${NAVER_MOCK:-true}
+      NAVER_API_BASE_URL: ${NAVER_API_BASE_URL-http://naver-mock:4010} # service → mock, inside the compose network
+      NAVER_PAYMENT_PAGE_BASE_URL: ${NAVER_PAYMENT_PAGE_BASE_URL-http://localhost:4010} # browser → mock payment page
+      NAVER_RESULT_URL: http://localhost:3000/result.html
+      NAVER_SUBSCRIPTION_RESULT_URL: http://localhost:3000/result.html?kind=subscription
+      NAVER_SUBSCRIPTION_SCHEDULER: "true"
+      NAVER_SUBSCRIPTION_POLL_MS: 10000
+      NAVER_SUBSCRIPTION_RETRY_DELAY_MS: 60000
+      DEMO_MODE: ${DEMO_MODE:-true}
+    ports:
+      - "3000:3000"
+
+volumes:
+  naver-pay-db:

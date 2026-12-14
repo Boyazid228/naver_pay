@@ -1,0 +1,9 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/core" },
+    { "path": "packages/naver" },
+    { "path": "apps/naver-mock" },
+    { "path": "apps/naver-service" }
+  ]
+}

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>결제 결과 · Demo Shop</title>
+<style>
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Malgun Gothic",sans-serif; background:#f4f5f7; color:#1e1e23; }
+  main { max-width:480px; margin:60px auto; padding:0 16px; }
+  .card { background:#fff; border-radius:14px; padding:28px; box-shadow:0 1px 3px rgba(0,0,0,.06); text-align:center; }
+  .icon { font-size:48px; }
+  h1 { font-size:22px; margin:10px 0 6px; }
+  p { color:#6b6e76; font-size:14px; line-height:1.6; }
+  table { width:100%; font-size:13px; margin-top:16px; border-collapse:collapse; text-align:left; }
+  td { padding:6px; border-bottom:1px solid #e6e8eb; }
+  td:first-child { color:#6b6e76; width:40%; }
+  a.btn { display:inline-block; margin-top:20px; background:#03c75a; color:#fff; padding:12px 22px; border-radius:10px; text-decoration:none; font-weight:700; }
+</style>
+</head>
+<body>
+<main><div class="card" id="card"></div></main>
+<script>
+const q = new URLSearchParams(location.search);
+const kind = q.get('kind') === 'subscription' ? 'subscription' : 'payment';
+const status = q.get('status');
+const reason = q.get('reason');
+const code = q.get('code');
+
+const MESSAGES = {
+  payment: {
+    paid: ['✅', '결제가 완료되었습니다', '네이버페이 승인(v2.2/apply/payment) 후 승인 금액이 주문 금액과 일치하는 것을 확인했습니다.'],
+    cancelled: ['↩️', '결제를 취소했습니다', '구매자가 네이버페이 결제창에서 취소했습니다 (UserCancel).'],
+    failed: ['❌', '결제에 실패했습니다', '네이버페이가 실패 결과를 반환했습니다.'],
+    pending: ['⏳', '결제 확인 중입니다', '아직 승인되지 않았습니다.'],
+    error: ['⚠️', '결제를 확인하지 못했습니다', '네이버페이 승인 요청이 거절되었거나 응답이 없었습니다. 주문은 결제 완료로 처리되지 않고 "pending" 상태로 남습니다.'],
+  },
+  subscription: {
+    active: ['✅', '정기결제가 등록되었습니다', 'recurrentId 를 발급받았습니다. 첫 결제는 스케줄러가 실행합니다 (데모: "다음 결제일로 이동").'],
+    failed: ['❌', '정기결제 등록에 실패했습니다', '구매자가 취소했거나 이미 같은 상품으로 등록되어 있습니다.'],
+    error: ['⚠️', '등록을 확인하지 못했습니다', '네이버페이 등록 승인 요청이 실패했습니다.'],
+  },
+};
+const REASONS = {
+  amount_mismatch: '⚠️ 승인 금액이 주문 금액과 달라 결제를 자동 취소(v1/cancel)하고 실패 처리했습니다.',
+  UserCancel: '구매자가 등록을 취소했습니다 (UserCancel).',
+  DataExist: '이미 같은 상품 코드로 유효한 자동결제가 있습니다 (DataExist).',
+};
+
+const [icon, title, text] = (MESSAGES[kind][status] ?? MESSAGES[kind].error);
+const rows = [...q.entries()].filter(([k]) => k !== 'kind').map(([k, v]) => `<tr><td>${k}</td><td><code>${v.replace(/[<>&]/g, '')}</code></td></tr>`).join('');
+document.getElementById('card').innerHTML = `
+  <div class="icon">${icon}</div>
+  <h1>${title}</h1>
+  <p>${text}</p>
+  ${reason ? `<p><b>${REASONS[reason] ?? reason}</b></p>` : ''}
+  ${code ? `<p>오류 코드: <b>${code.replace(/[<>&]/g, '')}</b></p>` : ''}
+  <table>${rows}</table>
+  <a class="btn" href="/">데모 메인으로</a>`;
+</script>
+</body>
+</html>

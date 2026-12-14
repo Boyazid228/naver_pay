@@ -1,0 +1,31 @@
+{
+  "name": "naver-pay",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Naver Pay integration (one-time + recurrent payments) with a mock Naver Pay server for demos",
+  "type": "module",
+  "packageManager": "pnpm@10.28.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b",
+    "test": "vitest run",
+    "mock": "pnpm build && node apps/naver-mock/dist/main.js",
+    "service": "pnpm build && node --env-file-if-exists=apps/naver-service/.env apps/naver-service/dist/main.js",
+    "db:up": "docker compose up -d --wait db",
+    "demo": "docker compose up --build",
+    "clean": "tsc -b --clean"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}
