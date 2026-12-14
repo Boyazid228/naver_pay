@@ -97,6 +97,8 @@ export function recurrentPage(r: RecurrentReservation): string {
 }
 
 const STARTED_AT = new Date().toISOString();
+/** Set when the mock runs next to the demo shop: resetting only the mock would leave the shop's DB out of sync. */
+const SHOP_URL = process.env.MOCK_SHOP_URL ?? '';
 const MERCHANT_NAME = 'Mock Shop (테스트 가맹점)';
 
 export function dashboard(store: MockStore): string {
@@ -121,7 +123,11 @@ export function dashboard(store: MockStore): string {
         <button class="primary small" style="width:auto">Add fault</button>
       </form>
       <ul>${faultRows || '<li class="note">none</li>'}</ul>
-      ${form('/__mock/reset', {}, '🗑 Reset all mock data')}
+      ${
+        SHOP_URL
+          ? `<p class="note">To start over, use <a href="${esc(SHOP_URL)}">🗑 데모 초기화 in the demo shop</a>: it clears the shop's database and this mock together, so they stay in sync.</p>`
+          : form('/__mock/reset', {}, '🗑 Reset all mock data')
+      }
     </div>
     <div class="card"><h3>Recurrent registrations (자동결제)</h3><table><tr><th>recurrentId</th><th>productCode</th><th>state</th><th>registered</th><th>expired</th><th>demo controls</th></tr>
       ${rows(

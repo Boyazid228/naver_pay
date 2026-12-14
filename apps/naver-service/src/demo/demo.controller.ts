@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, Inject, NotFoundException, Param, ParseUUIDPipe, Post } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Inject, Logger, NotFoundException, Param, ParseUUIDPipe, Post, type OnApplicationBootstrap } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { PaymentError, ProviderRegistry, isPaymentError, type PaymentResult } from '@payments/core';
@@ -36,7 +36,9 @@ export class RefundDto {
  * Turned off with `DEMO_MODE=false`.
  */
 @Controller('demo')
-export class DemoController {
+export class DemoController implements OnApplicationBootstrap {
+  private readonly logger = new Logger(DemoController.name);
+
   constructor(
     @InjectRepository(PaymentEntity) private readonly payments: Repository<PaymentEntity>,
     @InjectRepository(PaymentEventEntity) private readonly paymentEvents: Repository<PaymentEventEntity>,
@@ -50,15 +52,24 @@ export class DemoController {
   ) {}
 
   /**
+   * The mock keeps its data in memory, so after a restart it no longer knows the
+   * payments in our database (refund → InvalidPaymentId). In mock mode start empty
+   * too, unless DEMO_RESET_ON_START=false.
+   */
+  async onApplicationBootstrap(): Promise<void> {
+    if (!this.isMock() || this.config.get<string>('DEMO_RESET_ON_START') === 'false') return;
+    await this.truncate();
+    this.logger.log('Mock mode: demo tables cleared on start (the mock starts empty too)');
+  }
+
+  /**
    * Start the demo from scratch: empty our tables and, in mock mode, the mock's
    * in-memory state too. Never available with DEMO_MODE=false (the module isn't loaded).
    */
   @Post('reset')
   @HttpCode(200)
   async reset() {
-    await this.dataSource.query(
-      'TRUNCATE "naver_subscription_charges", "naver_subscriptions", "payment_events", "payments" RESTART IDENTITY CASCADE',
-    );
+    await this.truncate();
     let mock: 'reset' | 'skipped' | 'failed' = 'skipped';
     const naver = naverConfigFromEnv();
     if (this.config.get<string>('NAVER_MOCK') === 'true' && naver.apiBaseUrl) {
@@ -105,7 +116,7 @@ export class DemoController {
   @Get('payments/:id/naver')
   async naverView(@Param('id', new ParseUUIDPipe()) id: string) {
     const payment = await this.findPayment(id);
-    return this.registry.get('naver').getPayment(payment.providerPaymentId);
+    return this.registry.get('naver').getPayment(payment.providerPaymentId).catch((err) => this.explainMockReset(err));
   }
 
   /** Full or partial refund (Naver v1/cancel) through the adapter, then record the new status. */
@@ -127,7 +138,7 @@ export class DemoController {
       });
     } catch (err) {
       // E.g. the first refund timed out but Naver did it: take Naver's state as the truth.
-      if (!isPaymentError(err) || err.code !== 'ALREADY_CANCELLED') throw err;
+      if (!isPaymentError(err) || err.code !== 'ALREADY_CANCELLED') this.explainMockReset(err);
       result = await naver.getPayment(payment.providerPaymentId);
       source = 'reconcile';
     }
@@ -178,6 +189,30 @@ export class DemoController {
   async releaseLocks() {
     const res = await this.subscriptions.update({ lockedUntil: Not(IsNull()) }, { lockedUntil: null });
     return { released: res.affected ?? 0 };
+  }
+
+  private isMock(): boolean {
+    return this.config.get<string>('NAVER_MOCK') === 'true';
+  }
+
+  private truncate(): Promise<unknown> {
+    return this.dataSource.query(
+      'TRUNCATE "naver_subscription_charges", "naver_subscriptions", "payment_events", "payments" RESTART IDENTITY CASCADE',
+    );
+  }
+
+  /** In mock mode a Naver NOT_FOUND almost always means the mock was reset or restarted. */
+  private explainMockReset(err: unknown): never {
+    if (this.isMock() && isPaymentError(err) && err.code === 'NOT_FOUND') {
+      throw new PaymentError(
+        'NOT_FOUND',
+        'Mock Naver Pay에 이 결제가 없습니다 (mock 데이터가 초기화/재시작됨). 상단의 🗑 데모 초기화를 눌러 다시 시작하세요. ' +
+          `(${err.message})`,
+        'naver',
+        { cause: err },
+      );
+    }
+    throw err;
   }
 
   private async findPayment(id: string): Promise<PaymentEntity> {
