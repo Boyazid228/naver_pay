@@ -46,6 +46,11 @@ A plain Render **Web Service** (Docker, no env vars) also works: the image's def
 starts the mock, the service and, with no `DB_HOST` / `DATABASE_URL`, an embedded Postgres inside
 the container (data is lost on each restart).
 
+**Online demo on the real Naver Pay sandbox:** in the Render service → Environment add
+`NAVER_MOCK=false`, `NAVER_CLIENT_ID`, `NAVER_CLIENT_SECRET`, `NAVER_CHAIN_ID` (keys from
+developers.pay.naver.com) and redeploy. The mock is then not started; the shop calls
+`dev-pay.paygate.naver.com` and opens `test-m.pay.naver.com`. Remove `NAVER_MOCK` to go back to the mock.
+
 Free services sleep after ~15 min without traffic; the first request then takes about a minute.
 Free Render Postgres expires after 30 days.
 
