@@ -26,6 +26,7 @@ const ROUTES: Array<{ match: RegExp; handler: Handler }> = [
     match: /^\/v2\.3\/list\/history\/([^/]+)$/,
     handler: (s, json, _f, path) => s.history(decodeURIComponent(path.match(/history\/([^/]+)$/)![1]!), json),
   },
+  { match: /^\/v2\.3\/list\/history$/, handler: (s, json) => s.historyByTime(json) },
   { match: /^\/recurrent\/regist\/v1\/reserve$/, handler: (s, _j, form) => s.recurrentRegisterReserve(form) },
   { match: /^\/recurrent\/regist\/v1\/approval$/, handler: (s, _j, form) => s.recurrentRegisterApprove(form) },
   { match: /^\/recurrent\/pay\/v3\/reserve$/, handler: (s, _j, form) => s.recurrentPayReserve(form) },

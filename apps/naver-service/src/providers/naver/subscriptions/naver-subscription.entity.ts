@@ -75,9 +75,13 @@ export class NaverSubscriptionEntity {
   @Column({ name: 'start_at', type: 'timestamptz', nullable: true })
   startAt: Date | null;
 
-  /** Start of period 1; every later period is counted from here. */
+  /** Billing dates are counted from here: period `anchor_period + n` starts n intervals after it. */
   @Column({ name: 'anchor_at', type: 'timestamptz', nullable: true })
   anchorAt: Date | null;
+
+  /** Periods already paid when `anchor_at` was set. Moves forward when a late payment restarts the cycle. */
+  @Column({ name: 'anchor_period', type: 'int', default: 0 })
+  anchorPeriod: number;
 
   /** Periods paid so far. The next charge is for period `periods_paid + 1`. */
   @Column({ name: 'periods_paid', type: 'int', default: 0 })

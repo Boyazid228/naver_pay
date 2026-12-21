@@ -1,8 +1,8 @@
 import { Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { PaymentError, isPaymentError } from '@payments/core';
+import { PaymentError, isPaymentError, type PaymentErrorCode } from '@payments/core';
 import { NaverApiError, NaverSubscriptions } from '@payments/naver';
-import { DataSource, type Repository } from 'typeorm';
+import { DataSource, type FindOptionsWhere, type Repository } from 'typeorm';
 import { PaymentEventEntity } from '../../../payments/payment-event.entity.js';
 import { PaymentEventsService, isUniqueViolation } from '../../../payments/payment-events.service.js';
 import { PaymentEntity } from '../../../payments/payment.entity.js';
@@ -15,14 +15,27 @@ export const NAVER_SUBSCRIPTIONS = Symbol('NAVER_SUBSCRIPTIONS');
 export const NAVER_SUBSCRIPTION_OPTIONS = Symbol('NAVER_SUBSCRIPTION_OPTIONS');
 
 export interface NaverSubscriptionOptions {
-  /** Failed charges in a row before a subscription becomes `past_due`. */
+  /** Declined charges in a row before a subscription becomes `past_due`. */
   maxAttempts: number;
-  /** Wait between failed attempts for the same period. */
+  /** Wait between declined attempts for the same period. */
   retryDelayMs: number;
-  /** How long the scheduler holds a subscription while charging it. Must exceed reserve + approve timeouts. */
+  /** How long the scheduler holds one subscription while charging it. Must exceed reserve + approve timeouts. */
   leaseMs: number;
-  /** Subscriptions charged per scheduler tick. */
+  /** Subscriptions charged per scheduler tick (claimed one at a time). */
   batchSize: number;
+  /**
+   * After this long with an unknown approval outcome (counted from the `payments` row,
+   * written right after reserve), ask Naver's history instead of approving again.
+   */
+  unknownOutcomeLimitMs: number;
+  /**
+   * A reserve that keeps failing with a per-subscription error (not a decline, not
+   * Naver down, not our credentials) is retried this long, then the subscription
+   * becomes `past_due` so someone looks at it.
+   */
+  reserveRetryLimitMs: number;
+  /** `registering` rows older than this become `failed` (the user left the Naver page). */
+  registrationTtlMs: number;
 }
 
 export const DEFAULT_SUBSCRIPTION_OPTIONS: NaverSubscriptionOptions = {
@@ -30,18 +43,35 @@ export const DEFAULT_SUBSCRIPTION_OPTIONS: NaverSubscriptionOptions = {
   retryDelayMs: 24 * 60 * 60 * 1000,
   leaseMs: 10 * 60 * 1000,
   batchSize: 20,
+  unknownOutcomeLimitMs: 24 * 60 * 60 * 1000,
+  reserveRetryLimitMs: 24 * 60 * 60 * 1000,
+  registrationTtlMs: 60 * 60 * 1000,
 };
+
+/** Naver's minimum charge, in KRW. */
+export const MIN_SUBSCRIPTION_AMOUNT = 10;
+/** Naver `merchantUserId` limit, in UTF-8 bytes. */
+const MAX_CUSTOMER_ID_BYTES = 50;
+/** Naver `productName` limit, in UTF-8 bytes. */
+const MAX_PRODUCT_NAME_BYTES = 512;
+
+/** Only these mean the customer's payment was refused: the charge failed and a later attempt is due. */
+const DECLINE_CODES: readonly PaymentErrorCode[] = ['PAYMENT_DECLINED', 'INSUFFICIENT_FUNDS'];
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ENDED: readonly NaverSubscriptionStatus[] = ['cancelled', 'expired', 'failed'];
 
 export interface RegistrationReturnResult {
   subscription: NaverSubscriptionEntity;
-  /** Naver's resultCode when registration did not complete (UserCancel, DataExist, …). */
+  /** Why registration did not complete (Naver resultCode, or the error code). */
   reason?: string;
 }
 
-/** What one charge attempt ended in. */
+/**
+ * What one charge attempt ended in.
+ * - `retry_later`: nothing decided (Naver down, unknown outcome, or our own config/request error);
+ *   the same attempt runs again after the lease. Does not count as a decline.
+ */
 export type ChargeOutcome = 'paid' | 'declined' | 'past_due' | 'expired' | 'retry_later' | 'skipped';
 
 /**
@@ -53,7 +83,13 @@ export type ChargeOutcome = 'paid' | 'declined' | 'past_due' | 'expired' | 'retr
  * - the charge row for (subscription, period, attempt) is created once;
  * - Naver reserve/approve get deterministic idempotency keys;
  * - the Naver paymentId is stored before approval, so a crash in between
- *   resumes with the same payment instead of charging twice.
+ *   resumes with the same payment instead of charging twice;
+ * - a payment is only marked `failed` on a definite decline. Anything else
+ *   keeps it `pending` and approves the same paymentId again, so a new attempt
+ *   (a new chargeId) is never started while the previous one might have been paid.
+ *
+ * Status changes are compare-and-set (`WHERE status = <expected>`), so a
+ * concurrent cancel is never overwritten by a registration or a charge.
  */
 @Injectable()
 export class NaverSubscriptionsService {
@@ -71,9 +107,7 @@ export class NaverSubscriptionsService {
 
   /** Idempotent per `subscriptionId`: a repeated request returns the stored subscription. */
   async create(dto: CreateNaverSubscriptionDto): Promise<NaverSubscriptionEntity> {
-    if (dto.amount.currency !== 'KRW') {
-      throw new PaymentError('INVALID_REQUEST', 'Naver Pay subscriptions are KRW only', 'naver');
-    }
+    validateForNaver(dto);
     let sub = await this.subscriptions.findOneBy({ externalId: dto.subscriptionId });
     if (!sub) {
       try {
@@ -90,6 +124,7 @@ export class NaverSubscriptionsService {
             status: 'registering',
             startAt: dto.startAt ? new Date(dto.startAt) : null,
             periodsPaid: 0,
+            anchorPeriod: 0,
             failedAttempts: 0,
           }),
         );
@@ -101,14 +136,22 @@ export class NaverSubscriptionsService {
     if (sub.status !== 'registering' || sub.reserveId) return sub;
 
     // New, or a previous request died before saving the reserveId (same key → same reserveId).
-    const start = await this.naver.startRegistration({
-      subscriptionId: sub.id,
-      customerId: sub.customerId,
-      productCode: sub.productCode,
-      productName: sub.productName,
-      firstAmount: { amount: sub.amount, currency: 'KRW' },
-      returnUrl: dto.returnUrl,
-    });
+    let start: Awaited<ReturnType<NaverSubscriptions['startRegistration']>>;
+    try {
+      start = await this.naver.startRegistration({
+        subscriptionId: sub.id,
+        customerId: sub.customerId,
+        productCode: sub.productCode,
+        productName: sub.productName,
+        firstAmount: { amount: sub.amount, currency: 'KRW' },
+        returnUrl: dto.returnUrl,
+      });
+    } catch (err) {
+      // Naver refused the request: nothing exists at Naver yet. Drop the row so the caller
+      // can fix the request and retry with the same subscriptionId (new row → new idempotency key).
+      if (!(isPaymentError(err) && err.retryable)) await this.subscriptions.delete({ id: sub.id, status: 'registering' });
+      throw err;
+    }
     await this.subscriptions.update({ id: sub.id }, { reserveId: start.reserveId, redirectUrl: start.redirectUrl });
     return { ...sub, reserveId: start.reserveId, redirectUrl: start.redirectUrl };
   }
@@ -121,7 +164,8 @@ export class NaverSubscriptionsService {
 
   /**
    * The user came back from the Naver registration page. The redirect is
-   * unsigned, so it only counts if it carries the reserveId we stored.
+   * unsigned, so it only counts if it carries the reserveId we stored. Failure
+   * redirects without one are ignored; `expireStaleRegistrations` cleans those up.
    */
   async handleRegistrationReturn(query: string): Promise<RegistrationReturnResult> {
     const ret = this.naver.parseRegistrationReturn(query);
@@ -135,54 +179,84 @@ export class NaverSubscriptionsService {
     if (!ret.reserveId || ret.reserveId !== sub.reserveId) {
       throw new PaymentError('INVALID_SIGNATURE', 'Naver return does not match the registration for this subscription', 'naver');
     }
-    // A reload of the return page: nothing more to do.
+    // A reload of the return page, or already cancelled/expired: nothing more to do.
     if (sub.status !== 'registering') return { subscription: sub };
 
     if (!ret.ok) {
       const lastError = ret.existingRecurrentId ? `${ret.resultCode} (existing recurrentId ${ret.existingRecurrentId})` : ret.resultCode;
-      const patch = { status: 'failed' as const, lastError: lastError.slice(0, 255), endedAt: new Date() };
-      await this.subscriptions.update({ id: sub.id }, patch);
-      return { subscription: { ...sub, ...patch }, reason: ret.resultCode };
+      return this.failRegistration(sub, lastError, ret.resultCode);
     }
 
-    const registration = await this.naver.completeRegistration(ret.reserveId, ret.tempReceiptId);
+    let recurrentId: string;
+    try {
+      ({ recurrentId } = await this.naver.completeRegistration(ret.reserveId, ret.tempReceiptId));
+    } catch (err) {
+      // Naver down: a reload of the return page retries with the same idempotency key.
+      if (isPaymentError(err) && err.retryable) throw err;
+      return this.failRegistration(sub, naverCode(err), naverCode(err));
+    }
+
     const now = new Date();
     const anchor = sub.startAt && sub.startAt > now ? sub.startAt : now;
-    const patch = {
-      status: 'active' as const,
-      recurrentId: registration.recurrentId,
-      anchorAt: anchor,
-      nextChargeAt: anchor,
-      lastError: null,
-    };
-    await this.subscriptions.update({ id: sub.id }, patch);
-    return { subscription: { ...sub, ...patch } };
+    const patch = { status: 'active' as const, recurrentId, anchorAt: anchor, anchorPeriod: 0, nextChargeAt: anchor, lastError: null };
+    if (await this.transition(sub.id, 'registering', patch)) return { subscription: { ...sub, ...patch } };
+
+    // Cancelled or expired while the user was on the Naver page: the registration
+    // we just completed must not stay alive at Naver.
+    const fresh = await this.subscriptions.findOneByOrFail({ id: sub.id });
+    if (fresh.recurrentId !== recurrentId) {
+      await this.expireQuietly(recurrentId, `subscription ${fresh.status} before registration completed`);
+    }
+    return { subscription: fresh };
   }
 
   /** Stop billing and expire the registration at Naver. Repeating it is harmless. */
   async cancel(id: string, reason = 'merchant request'): Promise<NaverSubscriptionEntity> {
-    const sub = await this.findOne(id);
-    if (ENDED.includes(sub.status)) return sub;
-    if (sub.recurrentId) await this.naver.expire(sub.recurrentId, reason);
-    const patch = { status: 'cancelled' as const, nextChargeAt: null, endedAt: new Date() };
-    await this.subscriptions.update({ id: sub.id }, patch);
-    return { ...sub, ...patch };
+    // Compare-and-set; re-read when a registration or charge changed the row meanwhile.
+    for (let i = 0; i < 3; i++) {
+      const sub = await this.findOne(id);
+      if (ENDED.includes(sub.status)) return sub;
+      if (sub.recurrentId) await this.naver.expire(sub.recurrentId, reason);
+      const patch = { status: 'cancelled' as const, nextChargeAt: null, endedAt: new Date() };
+      if (await this.transition(sub.id, sub.status, patch)) return { ...sub, ...patch };
+    }
+    throw new PaymentError('PROVIDER_UNAVAILABLE', `Naver subscription ${id} kept changing; retry the cancel`, 'naver');
   }
 
-  /** One scheduler tick: claim due subscriptions and charge them one by one. */
+  /** `registering` rows older than `registrationTtlMs` become `failed` (user never finished on Naver). */
+  async expireStaleRegistrations(): Promise<number> {
+    const rows: { id: string }[] = await this.dataSource.query(
+      `WITH expired AS (
+         UPDATE "naver_subscriptions"
+         SET "status" = 'failed', "last_error" = 'RegistrationExpired', "ended_at" = now(), "updated_at" = now()
+         WHERE "status" = 'registering' AND "created_at" < now() - ($1::int * interval '1 millisecond')
+         RETURNING "id"
+       )
+       SELECT "id" FROM expired`,
+      [this.options.registrationTtlMs],
+    );
+    return rows.length;
+  }
+
+  /**
+   * One scheduler tick: claim due subscriptions one at a time and charge each.
+   * Claiming per row means every lease starts when its charge starts, so a slow
+   * Naver can't let a lease run out before the row is reached.
+   */
   async chargeDue(): Promise<Record<string, ChargeOutcome>> {
-    const ids = await this.claimDue(this.options.batchSize);
     const outcomes: Record<string, ChargeOutcome> = {};
-    for (const id of ids) {
+    for (let i = 0; i < this.options.batchSize; i++) {
+      const [id] = await this.claimDue(1);
+      if (!id || id in outcomes) break;
       try {
         outcomes[id] = await this.chargeSubscription(id);
       } catch (err) {
-        // Unexpected (DB down, bug). The lease runs out and the next tick retries the same period.
+        // Unexpected (DB down, bug). The lease runs out and a later tick retries the same attempt.
         this.logger.error(`Charging Naver subscription ${id} failed`, err as Error);
         outcomes[id] = 'retry_later';
         continue;
       }
-      // `retry_later` keeps the lease, so a Naver outage is retried every `leaseMs`, not every tick.
+      // `retry_later` keeps the lease, so it is retried every `leaseMs`, not every tick.
       if (outcomes[id] !== 'retry_later') await this.subscriptions.update({ id }, { lockedUntil: null });
     }
     return outcomes;
@@ -235,7 +309,8 @@ export class NaverSubscriptionsService {
           amount: { amount: sub.amount, currency: 'KRW' },
         });
       } catch (err) {
-        return this.onChargeError(sub, err);
+        // A reserve moves no money, so a decline here is safe to count and anything else is retried.
+        return this.onChargeError(sub, err, charge);
       }
       payment = await this.recordPayment(sub, charge, naverPaymentId);
     }
@@ -246,32 +321,87 @@ export class NaverSubscriptionsService {
 
     try {
       const result = await this.naver.approveCharge(payment.providerPaymentId);
-      await this.events.applyStatusEvent({
-        paymentId: payment.id,
-        toStatus: result.status,
-        source: 'api',
-        providerEventId: `rapply:${result.approval.payHistId ?? result.paymentId}`,
-        // Our clock, not Naver's second-precision admissionYmdt, which can be older than the row we just wrote.
-        occurredAt: new Date(),
-        raw: { approval: result.approval, subscriptionId: sub.id, period },
-      });
+      await this.recordApproval(sub, payment, period, result.status, result.approval);
       return result.status === 'paid' ? this.onPaid(sub, period) : this.onDeclined(sub, 'Fail');
     } catch (err) {
-      // Only a definite answer from Naver fails the payment. A timeout, network error or
-      // unreadable response means the charge may have gone through: keep it pending and
-      // approve again later (same idempotency key, or AlreadyComplete → history).
-      if (!(err instanceof NaverApiError) || err.retryable) {
-        if (!isPaymentError(err)) throw err;
-        return this.onChargeError(sub, new PaymentError('PROVIDER_UNAVAILABLE', err.message, 'naver', { cause: err }));
+      if (isDecline(err) || naverCode(err) === 'InvalidRecurrentId') {
+        // Definite: Naver refused this payment, so a new attempt can't double-charge.
+        await this.events.applyStatusEvent({
+          paymentId: payment.id,
+          toStatus: 'failed',
+          source: 'api',
+          raw: { error: naverCode(err), subscriptionId: sub.id, period },
+        });
+        return this.onChargeError(sub, err);
       }
-      await this.events.applyStatusEvent({
-        paymentId: payment.id,
-        toStatus: 'failed',
-        source: 'api',
-        raw: { error: naverCode(err), subscriptionId: sub.id, period },
-      });
-      return this.onChargeError(sub, err);
+      return this.onUnknownOutcome(sub, payment, charge, period, err);
     }
+  }
+
+  /**
+   * Approve failed without a definite answer (timeout, unknown Naver code, our own
+   * auth/request error). Keep the payment pending and approve the same paymentId
+   * again later. After `unknownOutcomeLimitMs`, settle it from Naver's history.
+   */
+  private async onUnknownOutcome(
+    sub: NaverSubscriptionEntity,
+    payment: PaymentEntity,
+    charge: NaverSubscriptionChargeEntity,
+    period: number,
+    err: unknown,
+  ): Promise<ChargeOutcome> {
+    const code = naverCode(err);
+    // Counted from the payments row (written right after reserve), not the charge row (written
+    // before it), so time spent retrying the reserve never shortens the approve grace period.
+    if (Date.now() - payment.createdAt.getTime() < this.options.unknownOutcomeLimitMs) {
+      this.logRetry(sub, code, err);
+      await this.subscriptions.update({ id: sub.id }, { lastError: code });
+      return 'retry_later';
+    }
+
+    let status: Awaited<ReturnType<NaverSubscriptions['chargeStatus']>>;
+    try {
+      status = await this.naver.chargeStatus(payment.providerPaymentId);
+    } catch (historyErr) {
+      // Neither approve nor history answers for a day: stop and leave it to a person.
+      this.logger.error(
+        `Naver subscription ${sub.id}: outcome of payment ${payment.providerPaymentId} still unknown ` +
+          `(${code}, history: ${naverCode(historyErr)}). Marked past_due; check it by hand.`,
+      );
+      await this.transition(sub.id, 'active', { status: 'past_due', nextChargeAt: null, lastError: `UnknownOutcome: ${code}` });
+      return 'past_due';
+    }
+
+    if (status.status === 'paid') {
+      await this.recordApproval(sub, payment, period, 'paid', status.approval);
+      return this.onPaid(sub, period);
+    }
+    this.logger.warn(`Naver subscription ${sub.id}: payment ${payment.providerPaymentId} was never approved (${code})`);
+    await this.events.applyStatusEvent({
+      paymentId: payment.id,
+      toStatus: 'failed',
+      source: 'reconcile',
+      raw: { error: code, history: 'no approval', subscriptionId: sub.id, period },
+    });
+    return this.onDeclined(sub, `NotApproved: ${code}`);
+  }
+
+  private async recordApproval(
+    sub: NaverSubscriptionEntity,
+    payment: PaymentEntity,
+    period: number,
+    status: 'paid' | 'failed',
+    approval: { payHistId?: string } | undefined,
+  ): Promise<void> {
+    await this.events.applyStatusEvent({
+      paymentId: payment.id,
+      toStatus: status,
+      source: 'api',
+      providerEventId: `rapply:${approval?.payHistId ?? payment.providerPaymentId}`,
+      // Our clock, not Naver's second-precision admissionYmdt, which can be older than the row we just wrote.
+      occurredAt: new Date(),
+      raw: { approval, subscriptionId: sub.id, period },
+    });
   }
 
   private async chargeRow(sub: NaverSubscriptionEntity, period: number, attempt: number): Promise<NaverSubscriptionChargeEntity> {
@@ -334,62 +464,136 @@ export class NaverSubscriptionsService {
     }
   }
 
+  /**
+   * Period `period` is paid. `anchorAt` is the start of period `anchorPeriod + 1`,
+   * so the next charge (period + 1) starts `period - anchorPeriod` intervals after it.
+   * If that is not in the future (the period was paid late after declines), missed
+   * periods are **not** charged: the paid period is treated as starting now
+   * (`anchorAt = now`, `anchorPeriod = period - 1`) and the next one is one interval
+   * later. The customer is never charged several periods back to back, and later
+   * on-time payments keep the new dates without drifting.
+   */
   private async onPaid(sub: NaverSubscriptionEntity, period: number): Promise<ChargeOutcome> {
     const fresh = await this.subscriptions.findOneByOrFail({ id: sub.id });
-    const anchor = fresh.anchorAt ?? new Date();
-    await this.subscriptions.update(
-      { id: sub.id },
-      {
-        periodsPaid: period,
-        failedAttempts: 0,
-        lastError: null,
-        // Cancelled while we were charging: keep it cancelled, just record the paid period.
-        ...(fresh.status === 'active' ? { nextChargeAt: periodStart(anchor, fresh.intervalUnit, fresh.intervalCount, period) } : {}),
-      },
-    );
+    const now = new Date();
+    let anchorAt = fresh.anchorAt ?? now;
+    let anchorPeriod = fresh.anchorPeriod;
+    let next = periodStart(anchorAt, fresh.intervalUnit, fresh.intervalCount, period - anchorPeriod);
+    if (next <= now) {
+      anchorAt = now;
+      anchorPeriod = period - 1;
+      next = periodStart(anchorAt, fresh.intervalUnit, fresh.intervalCount, period - anchorPeriod);
+      this.logger.log(`Naver subscription ${sub.id}: period ${period} paid late, next charge moved to ${next.toISOString()}`);
+    }
+    const paid = { periodsPaid: period, failedAttempts: 0, lastError: null };
+    const scheduled = await this.transition(sub.id, 'active', { ...paid, anchorAt, anchorPeriod, nextChargeAt: next });
+    // Cancelled while we were charging: keep it cancelled, just record the paid period.
+    if (!scheduled) await this.subscriptions.update({ id: sub.id }, paid);
     return 'paid';
   }
 
   private async onDeclined(sub: NaverSubscriptionEntity, code: string): Promise<ChargeOutcome> {
     const attempts = sub.failedAttempts + 1;
     if (attempts >= this.options.maxAttempts) {
-      this.logger.warn(`Naver subscription ${sub.id} is past due after ${attempts} failed charges (${code})`);
-      await this.subscriptions.update(
-        { id: sub.id },
-        { status: 'past_due', failedAttempts: attempts, nextChargeAt: null, lastError: code },
-      );
+      this.logger.warn(`Naver subscription ${sub.id} is past due after ${attempts} declined charges (${code})`);
+      await this.transition(sub.id, 'active', { status: 'past_due', failedAttempts: attempts, nextChargeAt: null, lastError: code });
       return 'past_due';
     }
-    await this.subscriptions.update(
-      { id: sub.id },
-      { failedAttempts: attempts, nextChargeAt: new Date(Date.now() + this.options.retryDelayMs), lastError: code },
-    );
+    await this.transition(sub.id, 'active', {
+      failedAttempts: attempts,
+      nextChargeAt: new Date(Date.now() + this.options.retryDelayMs),
+      lastError: code,
+    });
     return 'declined';
   }
 
-  private async onChargeError(sub: NaverSubscriptionEntity, err: unknown): Promise<ChargeOutcome> {
+  /**
+   * Classify a reserve or definite-approve error:
+   * - customer decline → counts as a failed attempt;
+   * - `InvalidRecurrentId` → the registration is gone at Naver (user cancelled in the Naver app);
+   * - Naver down or our credentials rejected → affects every subscription, so retry the same
+   *   attempt later with no cap (fixing the outage or the secret resumes billing on its own);
+   * - anything else on reserve (`InvalidParameter`, `DUPLICATE_ORDER`, 404, unknown) is specific
+   *   to this subscription: retried for `reserveRetryLimitMs` (from the charge row), then
+   *   `past_due` with `lastError`, logged once at error level so someone looks at it.
+   * Never counts against the customer unless it is a decline.
+   */
+  private async onChargeError(sub: NaverSubscriptionEntity, err: unknown, charge?: NaverSubscriptionChargeEntity): Promise<ChargeOutcome> {
     const code = naverCode(err);
-    if (isPaymentError(err) && err.retryable) {
-      // Naver or the bank is down: same period, same attempt, after the lease runs out.
-      this.logger.warn(`Naver subscription ${sub.id}: charge postponed (${code})`);
-      await this.subscriptions.update({ id: sub.id }, { lastError: code });
-      return 'retry_later';
-    }
     if (code === 'InvalidRecurrentId') {
-      // The registration is gone at Naver, most likely the user cancelled it in the Naver app.
-      await this.subscriptions.update(
-        { id: sub.id },
-        { status: 'expired', nextChargeAt: null, lastError: code, endedAt: new Date() },
-      );
+      await this.transition(sub.id, 'active', { status: 'expired', nextChargeAt: null, lastError: code, endedAt: new Date() });
       return 'expired';
     }
-    return this.onDeclined(sub, code);
+    if (isDecline(err)) return this.onDeclined(sub, code);
+
+    const systemic = isPaymentError(err) && (err.retryable || err.code === 'AUTHENTICATION_FAILED');
+    if (charge && !systemic && Date.now() - charge.createdAt.getTime() >= this.options.reserveRetryLimitMs) {
+      this.logger.error(
+        `Naver subscription ${sub.id}: reserve kept failing with ${code} since ${charge.createdAt.toISOString()}. ` +
+          'Marked past_due; check it by hand.',
+        err as Error,
+      );
+      await this.transition(sub.id, 'active', { status: 'past_due', nextChargeAt: null, lastError: `ReserveFailed: ${code}`.slice(0, 255) });
+      return 'past_due';
+    }
+    this.logRetry(sub, code, err);
+    await this.subscriptions.update({ id: sub.id }, { lastError: code });
+    return 'retry_later';
+  }
+
+  private async failRegistration(sub: NaverSubscriptionEntity, lastError: string, reason: string): Promise<RegistrationReturnResult> {
+    const patch = { status: 'failed' as const, lastError: lastError.slice(0, 255), endedAt: new Date() };
+    if (await this.transition(sub.id, 'registering', patch)) return { subscription: { ...sub, ...patch }, reason };
+    return { subscription: await this.subscriptions.findOneByOrFail({ id: sub.id }) };
+  }
+
+  /** Compare-and-set on status. False when the row no longer has `from` (changed concurrently). */
+  private async transition(id: string, from: NaverSubscriptionStatus, patch: Partial<NaverSubscriptionEntity>): Promise<boolean> {
+    const where: FindOptionsWhere<NaverSubscriptionEntity> = { id, status: from };
+    const result = await this.subscriptions.update(where, patch);
+    return (result.affected ?? 0) > 0;
+  }
+
+  private async expireQuietly(recurrentId: string, reason: string): Promise<void> {
+    try {
+      await this.naver.expire(recurrentId, reason);
+    } catch (err) {
+      this.logger.error(`Could not expire Naver registration ${recurrentId} (${reason}); expire it by hand`, err as Error);
+    }
+  }
+
+  /** Each retry logs a warning; the one-off error log comes when a cap moves the subscription to `past_due`. */
+  private logRetry(sub: NaverSubscriptionEntity, code: string, err: unknown): void {
+    if (isPaymentError(err) && err.code === 'AUTHENTICATION_FAILED') {
+      // Our credentials: every subscription is blocked until the config is fixed.
+      this.logger.error(`Naver subscription ${sub.id}: charge postponed, Naver rejected our credentials (${code})`);
+    } else {
+      this.logger.warn(`Naver subscription ${sub.id}: charge postponed (${code})`);
+    }
   }
 }
 
 /** Naver `merchantPayId` / `payments.order_id` for one attempt: ≤64 chars. */
 export function chargeId(subscriptionId: string, period: number, attempt: number): string {
   return `nsub_${subscriptionId.replace(/-/g, '')}_${period}_${attempt}`;
+}
+
+function validateForNaver(dto: CreateNaverSubscriptionDto): void {
+  const invalid = (message: string) => new PaymentError('INVALID_REQUEST', message, 'naver');
+  if (dto.amount.currency !== 'KRW') throw invalid('Naver Pay subscriptions are KRW only');
+  if (!Number.isInteger(dto.amount.amount) || dto.amount.amount < MIN_SUBSCRIPTION_AMOUNT) {
+    throw invalid(`Naver Pay subscriptions must charge at least ${MIN_SUBSCRIPTION_AMOUNT} KRW`);
+  }
+  if (Buffer.byteLength(dto.customerId, 'utf8') > MAX_CUSTOMER_ID_BYTES) {
+    throw invalid(`customerId must be at most ${MAX_CUSTOMER_ID_BYTES} bytes in UTF-8`);
+  }
+  if (Buffer.byteLength(dto.productName, 'utf8') > MAX_PRODUCT_NAME_BYTES) {
+    throw invalid(`productName must be at most ${MAX_PRODUCT_NAME_BYTES} bytes in UTF-8`);
+  }
+}
+
+function isDecline(err: unknown): boolean {
+  return err instanceof NaverApiError && DECLINE_CODES.includes(err.code);
 }
 
 function naverCode(err: unknown): string {

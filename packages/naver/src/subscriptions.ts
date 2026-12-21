@@ -191,8 +191,18 @@ export class NaverSubscriptions {
     try {
       approval = (await this.client.recurrentPayApprove(paymentId, idempotencyKey('rapply', paymentId))).detail;
     } catch (err) {
-      const original = err instanceof NaverApiError && err.naverCode === 'AlreadyComplete' ? await this.findApproval(paymentId) : undefined;
-      if (!original) throw err;
+      if (!(err instanceof NaverApiError) || err.naverCode !== 'AlreadyComplete') throw err;
+      const original = await this.findApproval(paymentId);
+      if (!original) {
+        // Naver says the charge went through but history doesn't show it yet:
+        // retry later rather than treating it as a decline.
+        throw new PaymentError(
+          'PROVIDER_UNAVAILABLE',
+          `Naver payment ${paymentId} is AlreadyComplete but its approval is not in history yet`,
+          'naver',
+          { cause: err },
+        );
+      }
       approval = original;
     }
     return {
@@ -231,6 +241,23 @@ export class NaverSubscriptions {
     }
     if (!raw) return { state: 'not_found' };
     return { state: raw.recurrentState === 'VALID' ? 'valid' : 'expired', raw };
+  }
+
+  /**
+   * What Naver's history says about a charge whose approval outcome is unknown:
+   * `paid` (approved), `not_paid` (history has no successful approval, so a new
+   * attempt cannot double-charge), with the approval when there is one.
+   */
+  async chargeStatus(paymentId: string): Promise<{ status: 'paid' | 'not_paid'; approval?: NaverPaymentDetail }> {
+    let approval: NaverPaymentDetail | undefined;
+    try {
+      approval = await this.findApproval(paymentId);
+    } catch (err) {
+      // Naver has no record of a payment that was reserved but never approved.
+      if (err instanceof NaverApiError && err.naverCode === 'InvalidPaymentId') return { status: 'not_paid' };
+      throw err;
+    }
+    return approval ? { status: 'paid', approval } : { status: 'not_paid' };
   }
 
   private async findApproval(paymentId: string): Promise<NaverPaymentDetail | undefined> {

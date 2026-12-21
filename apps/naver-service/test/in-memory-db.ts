@@ -29,6 +29,11 @@ export class InMemoryRepo<T extends Row> {
   update = vi.fn(async (where: Partial<T>, patch: Partial<T>) => {
     for (const row of this.rows) if (matches(row, where)) Object.assign(row, patch);
   });
+  delete = vi.fn(async (where: Partial<T>) => {
+    for (let i = this.rows.length - 1; i >= 0; i--) {
+      if (matches(this.rows[i], where)) this.rows.splice(i, 1);
+    }
+  });
   save = vi.fn(async (entity: T) => {
     if (entity.id) {
       const i = this.rows.findIndex((r) => r.id === entity.id);

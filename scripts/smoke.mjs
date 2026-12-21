@@ -109,8 +109,9 @@ console.log('— One-time payment —');
 {
   const { payment, orderId } = await createPayment(12000);
   const end = await pressButton(payment.redirectUrl, 'decline_at_approval');
-  check('decline at approval → status=error&code=PAYMENT_DECLINED', finalParams(end).code === 'PAYMENT_DECLINED', end);
-  check('payment row stays pending (never marked paid)', (await paymentByOrder(orderId)).status === 'pending');
+  // Naver's history confirms the order, so the decline is trusted and the order fails (never paid).
+  check('decline at approval → status=failed', finalParams(end).status === 'failed', end);
+  check('payment row failed (never marked paid)', (await paymentByOrder(orderId)).status === 'failed');
 }
 
 console.log('— Subscription (자동결제) —');

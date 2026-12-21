@@ -44,6 +44,8 @@ export class NaverSubscriptionScheduler implements OnApplicationBootstrap, OnApp
     if (this.running) return;
     this.running = (async () => {
       try {
+        const expired = await this.subscriptions.expireStaleRegistrations();
+        if (expired > 0) this.logger.log(`Naver subscriptions: ${expired} abandoned registrations marked failed`);
         const outcomes = await this.subscriptions.chargeDue();
         const count = Object.keys(outcomes).length;
         if (count > 0) this.logger.log(`Naver subscriptions charged: ${JSON.stringify(outcomes)}`);

@@ -340,6 +340,34 @@ export class MockStore {
     });
   }
 
+  /**
+   * `v2.3/list/history` without a paymentId: every record whose admissionYmdt is in
+   * [startTime, endTime] (yyyyMMddHHmmss, KST; Naver allows at most 31 days).
+   */
+  historyByTime(req: Record<string, unknown>): ApiResult {
+    const start = String(req.startTime ?? '');
+    const end = String(req.endTime ?? '');
+    if (!/^\d{14}$/.test(start) || !/^\d{14}$/.test(end) || start > end) {
+      return fail('InvalidParameter', 'startTime / endTime 형식이 올바르지 않습니다.');
+    }
+    const type = String(req.approvalType ?? 'ALL');
+    const all = [...this.payments.values()]
+      .flatMap((p) => p.history)
+      .filter((h) => h.admissionYmdt >= start && h.admissionYmdt <= end)
+      .filter((h) => type === 'ALL' || (type === 'APPROVAL' ? h.admissionTypeCode === '01' : h.admissionTypeCode !== '01'))
+      .sort((a, b) => b.admissionYmdt.localeCompare(a.admissionYmdt));
+    const rows = Math.min(Math.max(Number(req.rowsPerPage ?? 20), 1), 100);
+    const page = Math.max(Number(req.pageNumber ?? 1), 1);
+    const list = all.slice((page - 1) * rows, page * rows);
+    return ok({
+      list,
+      totalCount: all.length,
+      responseCount: list.length,
+      totalPageCount: Math.max(1, Math.ceil(all.length / rows)),
+      currentPageNumber: page,
+    });
+  }
+
   /* ---------------- Recurrent payment (자동결제) ---------------- */
 
   recurrentRegisterReserve(form: Record<string, string>): ApiResult {

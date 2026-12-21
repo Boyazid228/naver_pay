@@ -27,10 +27,25 @@ export function subscriptionOptionsFromEnv(env: NodeJS.ProcessEnv = process.env)
     // Reserve and approve may each take up to 60s, so never less than 3 minutes.
     leaseMs: num('NAVER_SUBSCRIPTION_LEASE_MS', DEFAULT_SUBSCRIPTION_OPTIONS.leaseMs, 180_000),
     batchSize: num('NAVER_SUBSCRIPTION_BATCH_SIZE', DEFAULT_SUBSCRIPTION_OPTIONS.batchSize, 1),
+    unknownOutcomeLimitMs: num(
+      'NAVER_SUBSCRIPTION_UNKNOWN_OUTCOME_LIMIT_MS',
+      DEFAULT_SUBSCRIPTION_OPTIONS.unknownOutcomeLimitMs,
+      60 * 60 * 1000,
+    ),
+    reserveRetryLimitMs: num('NAVER_SUBSCRIPTION_RESERVE_RETRY_LIMIT_MS', DEFAULT_SUBSCRIPTION_OPTIONS.reserveRetryLimitMs, 60 * 60 * 1000),
+    registrationTtlMs: num('NAVER_SUBSCRIPTION_REGISTRATION_TTL_MS', DEFAULT_SUBSCRIPTION_OPTIONS.registrationTtlMs, 10 * 60 * 1000),
   };
 }
 
-/** Naver Pay subscriptions (자동결제). Loaded with the other Naver routes, only when Naver is enabled. */
+/** True when `NAVER_SUBSCRIPTIONS_ENABLED=true`. Off by default until the `naver_subscriptions` migration exists. */
+export function naverSubscriptionsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.NAVER_SUBSCRIPTIONS_ENABLED === 'true';
+}
+
+/**
+ * Naver Pay subscriptions (자동결제). Loaded with the other Naver routes, only when
+ * Naver is enabled and `NAVER_SUBSCRIPTIONS_ENABLED=true`.
+ */
 @Module({
   imports: [
     TypeOrmModule.forFeature([NaverSubscriptionEntity, NaverSubscriptionChargeEntity, PaymentEntity]),
@@ -43,6 +58,7 @@ export function subscriptionOptionsFromEnv(env: NodeJS.ProcessEnv = process.env)
     NaverSubscriptionsService,
     NaverSubscriptionScheduler,
   ],
+  // The demo routes (apps/naver-service/src/demo) use the service directly.
   exports: [NaverSubscriptionsService],
 })
 export class NaverSubscriptionsModule {}

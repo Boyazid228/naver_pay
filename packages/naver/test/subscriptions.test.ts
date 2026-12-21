@@ -110,6 +110,19 @@ describe('NaverSubscriptions registration', () => {
       subscriptionId: 's1',
     });
     expect(() => subs.parseRegistrationReturn('reserveId=R1')).toThrow(PaymentError);
+    // A `?` inside a value must not cut the query string.
+    expect(subs.parseRegistrationReturn('resultMessage=%EC%B7%A8%EC%86%8C?&resultCode=UserCancel&reserveId=R1')).toMatchObject({
+      ok: false,
+      resultCode: 'UserCancel',
+      resultMessage: '취소?',
+    });
+    expect(subs.parseRegistrationReturn('resultMessage=why?&resultCode=UserCancel&reserveId=R1')).toMatchObject({
+      resultCode: 'UserCancel',
+      resultMessage: 'why?',
+    });
+    expect(
+      subs.parseRegistrationReturn('https://api.example.com/webhooks/naver/recurrent?resultCode=Success&reserveId=R1&tempReceiptId=T1'),
+    ).toMatchObject({ ok: true, reserveId: 'R1' });
     expect(() => subs.parseRegistrationReturn('resultCode=Success&reserveId=R1')).toThrow(/tempReceiptId/);
   });
 
@@ -173,6 +186,20 @@ describe('NaverSubscriptions charges', () => {
     const { subs, calls } = setup(fail('AlreadyComplete'), ok({ list: [approval], totalPageCount: 1 }));
     await expect(subs.approveCharge('NP1')).resolves.toMatchObject({ status: 'paid', paymentId: 'NP1' });
     expect(calls[1]!.url).toBe(`${API}/v2.3/list/history/NP1`);
+  });
+
+  it('retries instead of failing when AlreadyComplete is not in history yet', async () => {
+    const { subs } = setup(fail('AlreadyComplete'), ok({ list: [], totalPageCount: 1 }));
+    const err = await subs.approveCharge('NP1').catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect((err as PaymentError).retryable).toBe(true);
+  });
+
+  it('reads a charge outcome from history', async () => {
+    const { subs } = setup(ok({ list: [approval], totalPageCount: 1 }), ok({ list: [], totalPageCount: 1 }), fail('InvalidPaymentId'));
+    await expect(subs.chargeStatus('NP1')).resolves.toMatchObject({ status: 'paid' });
+    await expect(subs.chargeStatus('NP1')).resolves.toEqual({ status: 'not_paid' });
+    await expect(subs.chargeStatus('NP1')).resolves.toEqual({ status: 'not_paid' });
   });
 
   it('maps declines and outages to shared error codes', async () => {

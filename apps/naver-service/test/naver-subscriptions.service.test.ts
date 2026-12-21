@@ -21,6 +21,9 @@ beforeAll(() => Logger.overrideLogger(false));
 
 type Row = Record<string, unknown>;
 const SUB_ID = '11111111-2222-3333-4444-555555555555';
+/** A monthly subscription that started an hour ago. */
+const ANCHOR = new Date(Date.now() - 3_600_000);
+const DAY = 86_400_000;
 
 function approval(over: Record<string, unknown> = {}) {
   return {
@@ -34,10 +37,32 @@ function approval(over: Record<string, unknown> = {}) {
   };
 }
 
+const matches = (row: Row, where: Row) => Object.entries(where).every(([k, v]) => row[k] === v);
+
+/** InMemoryRepo plus what this service needs: `update` reports affected rows (compare-and-set), and `delete`. */
+function casRepo<T extends Row>(repo: InMemoryRepo<T & { id?: string }>) {
+  const r = repo as InMemoryRepo<T & { id?: string }> & { delete: ReturnType<typeof vi.fn> };
+  r.update = vi.fn(async (where: Partial<T>, patch: Partial<T>) => {
+    let affected = 0;
+    for (const row of r.rows) if (matches(row, where as Row)) (Object.assign(row, patch), affected++);
+    return { affected } as never;
+  });
+  r.delete = vi.fn(async (where: Row) => {
+    const before = r.rows.length;
+    r.rows.splice(0, r.rows.length, ...r.rows.filter((row) => !matches(row, where)));
+    return { affected: before - r.rows.length };
+  });
+  return r;
+}
+
 function setup(sub: Partial<NaverSubscriptionEntity> = {}) {
-  const subscriptions = new InMemoryRepo<NaverSubscriptionEntity & Row>('sub');
+  const subscriptions = casRepo(new InMemoryRepo<NaverSubscriptionEntity & Row>('sub'));
   const charges = new InMemoryRepo<NaverSubscriptionChargeEntity & Row>('chg');
+  const saveCharge = charges.save.getMockImplementation()!;
+  charges.save = vi.fn(async (c: NaverSubscriptionChargeEntity & Row) => saveCharge({ createdAt: new Date(), ...c }));
   const payments = new InMemoryRepo<PaymentEntity & Row>('pay');
+  const savePayment = payments.save.getMockImplementation()!;
+  payments.save = vi.fn(async (p: PaymentEntity & Row) => savePayment({ createdAt: new Date(), ...p }));
   const events = new InMemoryRepo<PaymentEventEntity & Row>('evt');
   subscriptions.rows.push({
     id: SUB_ID,
@@ -54,10 +79,11 @@ function setup(sub: Partial<NaverSubscriptionEntity> = {}) {
     redirectUrl: null,
     recurrentId: 'RC1',
     startAt: null,
-    anchorAt: new Date('2026-01-31T01:00:00Z'),
+    anchorAt: ANCHOR,
+    anchorPeriod: 0,
     periodsPaid: 0,
     failedAttempts: 0,
-    nextChargeAt: new Date('2026-01-31T01:00:00Z'),
+    nextChargeAt: ANCHOR,
     lockedUntil: new Date(Date.now() + 60_000),
     lastError: null,
     endedAt: null,
@@ -72,6 +98,7 @@ function setup(sub: Partial<NaverSubscriptionEntity> = {}) {
     approveCharge: vi.fn(async () => ({ paymentId: 'NP1', status: 'paid', occurredAt: new Date(), approval: approval() })),
     expire: vi.fn(async () => undefined),
     getRegistration: vi.fn(),
+    chargeStatus: vi.fn(async () => ({ status: 'paid', approval: approval() })),
   };
   // Use the real parser: it has no side effects.
   naver.parseRegistrationReturn.mockImplementation((q: string) => {
@@ -162,6 +189,38 @@ describe('NaverSubscriptionsService.create', () => {
       code: 'INVALID_REQUEST',
     });
   });
+
+  it('rejects amounts Naver can never charge (under 10 won) before registration', async () => {
+    const { service, naver } = setup();
+    await expect(service.create({ ...dto, amount: { amount: 9, currency: 'KRW' } })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+    expect(naver.startRegistration).not.toHaveBeenCalled();
+  });
+
+  it('checks customerId in UTF-8 bytes, not characters', async () => {
+    const { service, naver } = setup();
+    // 20 Korean characters = 60 bytes: passes MaxLength(50) but not Naver's 50-byte limit.
+    await expect(service.create({ ...dto, customerId: '가'.repeat(20) })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+    expect(naver.startRegistration).not.toHaveBeenCalled();
+  });
+
+  it('drops the row when Naver refuses the registration, so the caller can retry with a fixed request', async () => {
+    const { service, naver, subscriptions } = setup();
+    naver.startRegistration.mockRejectedValueOnce(new NaverApiError('INVALID_REQUEST', 'InvalidParameter', 'bad'));
+    await expect(service.create(dto)).rejects.toMatchObject({ naverCode: 'InvalidParameter' });
+    expect(subscriptions.rows.find((r) => r.externalId === 'ext-2')).toBeUndefined();
+
+    const sub = await service.create({ ...dto, productName: 'Fixed plan' });
+    expect(sub).toMatchObject({ status: 'registering', reserveId: 'R-new', productName: 'Fixed plan' });
+  });
+
+  it('keeps the row when Naver is down, so a retry reuses the same idempotency key', async () => {
+    const { service, naver, subscriptions } = setup();
+    naver.startRegistration.mockRejectedValueOnce(new PaymentError('PROVIDER_UNAVAILABLE', 'down', 'naver'));
+    await expect(service.create(dto)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    const row = subscriptions.rows.find((r) => r.externalId === 'ext-2')!;
+    await service.create(dto);
+    expect(naver.startRegistration).toHaveBeenLastCalledWith(expect.objectContaining({ subscriptionId: row.id }));
+  });
 });
 
 describe('NaverSubscriptionsService.handleRegistrationReturn', () => {
@@ -201,6 +260,28 @@ describe('NaverSubscriptionsService.handleRegistrationReturn', () => {
     expect(sub0()).toMatchObject({ status: 'failed', lastError: 'UserCancel' });
   });
 
+  it('marks the registration failed when Naver refuses to complete it', async () => {
+    const { service, naver, sub0 } = setup(registering);
+    naver.completeRegistration.mockRejectedValueOnce(new NaverApiError('INVALID_REQUEST', 'InvalidParameter', 'bad'));
+    const result = await service.handleRegistrationReturn(`resultCode=Success&reserveId=R1&tempReceiptId=T1&subscriptionId=${SUB_ID}`);
+    expect(result.reason).toBe('InvalidParameter');
+    expect(sub0()).toMatchObject({ status: 'failed', lastError: 'InvalidParameter' });
+  });
+
+  it('does not bring back a subscription cancelled during registration, and expires the new recurrentId', async () => {
+    const { service, naver, sub0 } = setup(registering);
+    naver.completeRegistration.mockImplementationOnce(async () => {
+      Object.assign(sub0(), { status: 'cancelled' }); // merchant cancels while the user is on the Naver page
+      return { recurrentId: 'RC-new', userEmail: 'x', userIdentifier: 'y' };
+    });
+    const { subscription } = await service.handleRegistrationReturn(
+      `resultCode=Success&reserveId=R1&tempReceiptId=T1&subscriptionId=${SUB_ID}`,
+    );
+    expect(subscription.status).toBe('cancelled');
+    expect(sub0()).toMatchObject({ status: 'cancelled', recurrentId: null, nextChargeAt: null });
+    expect(naver.expire).toHaveBeenCalledWith('RC-new', expect.any(String));
+  });
+
   it('does nothing on a reload after completion', async () => {
     const { service, naver } = setup();
     const { subscription } = await service.handleRegistrationReturn(
@@ -237,7 +318,7 @@ describe('NaverSubscriptionsService charging', () => {
     expect(charges.rows[0]).toMatchObject({ subscriptionId: SUB_ID, period: 1, attempt: 1, paymentId: payments.rows[0]!.id });
     expect(events.rows.map((e) => e.toStatus)).toEqual(['pending', 'paid']);
     expect(sub0()).toMatchObject({ periodsPaid: 1, failedAttempts: 0, lockedUntil: null });
-    expect(sub0().nextChargeAt!.toISOString()).toBe('2026-02-28T01:00:00.000Z');
+    expect(sub0().nextChargeAt).toEqual(periodStart(ANCHOR, 'month', 1, 1));
     expect(chargeId(SUB_ID, 12, 3).length).toBeLessThanOrEqual(64);
   });
 
@@ -286,6 +367,207 @@ describe('NaverSubscriptionsService charging', () => {
     expect(await service.chargeDue()).toEqual({ [SUB_ID]: 'retry_later' });
     expect(payments.rows[0]!.status).toBe('pending');
     expect(sub0().failedAttempts).toBe(0);
+  });
+
+  it('treats an unknown Naver answer on approve as an unknown outcome, never as a decline', async () => {
+    const { service, naver, payments, charges, sub0 } = setup();
+    naver.approveCharge.mockRejectedValueOnce(new NaverApiError('UNKNOWN', 'SomeNewCode', '?'));
+    expect(await service.chargeDue()).toEqual({ [SUB_ID]: 'retry_later' });
+    expect(payments.rows[0]!.status).toBe('pending');
+    expect(sub0()).toMatchObject({ failedAttempts: 0, lastError: 'SomeNewCode' });
+
+    // Next run approves the same paymentId again: no second attempt, no second charge row.
+    expect(await service.chargeDue()).toEqual({ [SUB_ID]: 'paid' });
+    expect(naver.approveCharge).toHaveBeenLastCalledWith('NP1');
+    expect(naver.reserveCharge).toHaveBeenCalledTimes(1);
+    expect(charges.rows).toHaveLength(1);
+  });
+
+  it('gives approve its full grace period even after a long run of reserve retries', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const { service, naver, payments, sub0 } = setup();
+      naver.reserveCharge.mockRejectedValueOnce(new NaverApiError('AUTHENTICATION_FAILED', 'InvalidMerchant', 'bad secret'));
+      expect(await service.chargeDue()).toEqual({ [SUB_ID]: 'retry_later' });
+
+      // 26h later the secret is fixed; reserve works, approve answers UNKNOWN, history doesn't show it yet.
+      vi.setSystemTime(Date.now() + 26 * 3_600_000);
+      naver.approveCharge.mockRejectedValueOnce(new NaverApiError('UNKNOWN', 'SomeNewCode', '?'));
+      naver.chargeStatus.mockResolvedValue({ status: 'not_paid' } as never);
+      expect(await service.chargeDue()).toEqual({ [SUB_ID]: 'retry_later' });
+      expect(naver.chargeStatus).not.toHaveBeenCalled();
+      expect(payments.rows[0]!.status).toBe('pending');
+      expect(sub0().failedAttempts).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('moves a subscription to past_due when reserve keeps failing for a reason specific to it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const { service, naver, sub0 } = setup();
+      naver.reserveCharge.mockRejectedValue(new NaverApiError('INVALID_REQUEST', 'InvalidParameter', 'bad'));
+      expect(await service.chargeDue()).toEqual({ [SUB_ID]: 'retry_later' });
+      expect(sub0()).toMatchObject({ status: 'active', lastError: 'InvalidParameter' });
+
+      vi.setSystemTime(Date.now() + DAY + 1000);
+      expect(await service.chargeDue()).toEqual({ [SUB_ID]: 'past_due' });
+      expect(sub0()).toMatchObject({ status: 'past_due', nextChargeAt: null, lastError: 'ReserveFailed: InvalidParameter', failedAttempts: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps retrying systemic reserve errors (our credentials, Naver down) past the cap', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const { service, naver, sub0 } = setup();
+      naver.reserveCharge.mockRejectedValue(new NaverApiError('AUTHENTICATION_FAILED', 'InvalidMerchant', 'bad secret'));
+      await service.chargeDue();
+      vi.setSystemTime(Date.now() + 3 * DAY);
+      expect(await service.chargeDue()).toEqual({ [SUB_ID]: 'retry_later' });
+      naver.reserveCharge.mockRejectedValue(new PaymentError('PROVIDER_UNAVAILABLE', 'down', 'naver'));
+      expect(await service.chargeDue()).toEqual({ [SUB_ID]: 'retry_later' });
+      expect(sub0().status).toBe('active');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not count our own auth or request errors against the customer', async () => {
+    const { service, naver, sub0 } = setup();
+    naver.reserveCharge.mockRejectedValue(new NaverApiError('AUTHENTICATION_FAILED', 'InvalidMerchant', 'bad secret'));
+    for (let i = 0; i < 5; i++) expect(await service.chargeDue()).toEqual({ [SUB_ID]: 'retry_later' });
+    expect(sub0()).toMatchObject({ status: 'active', failedAttempts: 0, lastError: 'InvalidMerchant' });
+
+    naver.approveCharge.mockRejectedValueOnce(new NaverApiError('INVALID_REQUEST', 'InvalidParameter', 'bad'));
+    naver.reserveCharge.mockResolvedValue('NP1');
+    expect(await service.chargeDue()).toEqual({ [SUB_ID]: 'retry_later' });
+    expect(sub0()).toMatchObject({ status: 'active', failedAttempts: 0 });
+  });
+
+  describe('after the unknown-outcome limit', () => {
+    async function stuck() {
+      const ctx = setup();
+      ctx.naver.approveCharge.mockRejectedValue(new PaymentError('UNKNOWN', 'non-JSON response', 'naver'));
+      await ctx.service.chargeDue();
+      ctx.payments.rows[0]!.createdAt = new Date(Date.now() - DAY - 1000);
+      return ctx;
+    }
+
+    it('settles a charge that history shows as paid', async () => {
+      const { service, naver, payments, sub0 } = await stuck();
+      expect(await service.chargeDue()).toEqual({ [SUB_ID]: 'paid' });
+      expect(naver.chargeStatus).toHaveBeenCalledWith('NP1');
+      expect(payments.rows[0]!.status).toBe('paid');
+      expect(sub0().periodsPaid).toBe(1);
+    });
+
+    it('fails a charge that history shows was never approved, and moves to the next attempt', async () => {
+      const { service, naver, payments, sub0 } = await stuck();
+      naver.chargeStatus.mockResolvedValueOnce({ status: 'not_paid' } as never);
+      expect(await service.chargeDue()).toEqual({ [SUB_ID]: 'declined' });
+      expect(payments.rows[0]!.status).toBe('failed');
+      expect(sub0()).toMatchObject({ failedAttempts: 1 });
+    });
+
+    it('stops with past_due when history does not answer either', async () => {
+      const { service, naver, payments, sub0 } = await stuck();
+      naver.chargeStatus.mockRejectedValueOnce(new PaymentError('PROVIDER_UNAVAILABLE', 'down', 'naver'));
+      expect(await service.chargeDue()).toEqual({ [SUB_ID]: 'past_due' });
+      expect(payments.rows[0]!.status).toBe('pending');
+      expect(sub0()).toMatchObject({ status: 'past_due', nextChargeAt: null });
+    });
+  });
+
+  it('does not relabel a concurrent cancel as expired', async () => {
+    const { service, naver, sub0 } = setup();
+    naver.reserveCharge.mockImplementationOnce(async () => {
+      Object.assign(sub0(), { status: 'cancelled', nextChargeAt: null }); // cancel() expired the recurrentId meanwhile
+      throw new NaverApiError('NOT_FOUND', 'InvalidRecurrentId', 'gone');
+    });
+    await service.chargeDue();
+    expect(sub0().status).toBe('cancelled');
+  });
+
+  it('keeps a subscription cancelled during a charge cancelled, but records the paid period', async () => {
+    const { service, naver, sub0 } = setup();
+    naver.approveCharge.mockImplementationOnce(async () => {
+      Object.assign(sub0(), { status: 'cancelled', nextChargeAt: null });
+      return { paymentId: 'NP1', status: 'paid', occurredAt: new Date(), approval: approval() } as never;
+    });
+    expect(await service.chargeDue()).toEqual({ [SUB_ID]: 'paid' });
+    expect(sub0()).toMatchObject({ status: 'cancelled', nextChargeAt: null, periodsPaid: 1 });
+  });
+
+  it('restarts the cycle after a late payment instead of charging missed periods back to back', async () => {
+    const anchor = new Date(Date.now() - 2 * DAY - 3_600_000);
+    const { service, naver, sub0 } = setup({ intervalUnit: 'day', anchorAt: anchor, nextChargeAt: anchor });
+    expect(await service.chargeDue()).toEqual({ [SUB_ID]: 'paid' });
+    const next = sub0().nextChargeAt!.getTime();
+    expect(next).toBeGreaterThan(Date.now() + DAY - 5000);
+    expect(next).toBeLessThanOrEqual(Date.now() + DAY);
+    // The paid period 1 now starts at the payment time.
+    expect(sub0()).toMatchObject({ periodsPaid: 1, anchorPeriod: 0 });
+  });
+
+  it('keeps the new dates after a late payment: a following on-time payment does not re-anchor or drift', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      // Monthly plan from Jan 31 (10:00 KST). Period 1 is only paid on Mar 5, after period 2 was due.
+      const anchor = new Date('2026-01-31T01:00:00Z');
+      vi.setSystemTime(new Date('2026-03-05T01:00:00Z'));
+      const { service, naver, sub0 } = setup({ anchorAt: anchor, nextChargeAt: anchor });
+      expect(await service.chargeDue()).toEqual({ [SUB_ID]: 'paid' });
+      expect(sub0()).toMatchObject({ periodsPaid: 1, anchorPeriod: 0, anchorAt: new Date('2026-03-05T01:00:00Z') });
+      expect(sub0().nextChargeAt).toEqual(new Date('2026-04-05T01:00:00Z'));
+
+      // Period 2 is paid on time, 5 minutes after it was due: no re-anchor, next is exactly one month on.
+      vi.setSystemTime(new Date('2026-04-05T01:05:00Z'));
+      naver.reserveCharge.mockResolvedValueOnce('NP2');
+      naver.approveCharge.mockResolvedValueOnce({ paymentId: 'NP2', status: 'paid', occurredAt: new Date(), approval: approval({ payHistId: 'H2' }) } as never);
+      expect(await service.chargeDue()).toEqual({ [SUB_ID]: 'paid' });
+      expect(sub0()).toMatchObject({ periodsPaid: 2, anchorPeriod: 0, anchorAt: new Date('2026-03-05T01:00:00Z') });
+      expect(sub0().nextChargeAt).toEqual(new Date('2026-05-05T01:00:00Z'));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps month-end dates when every payment is on time', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const anchor = new Date('2026-01-31T01:00:00Z');
+      vi.setSystemTime(new Date('2026-01-31T01:01:00Z'));
+      const { service, naver, sub0 } = setup({ anchorAt: anchor, nextChargeAt: anchor });
+      await service.chargeDue();
+      expect(sub0().nextChargeAt).toEqual(new Date('2026-02-28T01:00:00Z'));
+      vi.setSystemTime(new Date('2026-02-28T01:01:00Z'));
+      naver.reserveCharge.mockResolvedValueOnce('NP2');
+      naver.approveCharge.mockResolvedValueOnce({ paymentId: 'NP2', status: 'paid', occurredAt: new Date(), approval: approval({ payHistId: 'H2' }) } as never);
+      await service.chargeDue();
+      expect(sub0().nextChargeAt).toEqual(new Date('2026-03-31T01:00:00Z'));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('claims one row at a time, so each lease starts when its charge starts', async () => {
+    const { service, dataSource } = setup();
+    dataSource.query.mockResolvedValueOnce([{ id: SUB_ID }]).mockResolvedValueOnce([]);
+    await service.chargeDue();
+    expect(dataSource.query).toHaveBeenCalledTimes(2);
+    for (const call of dataSource.query.mock.calls) expect((call as unknown[])[1]).toEqual([1, DEFAULT_SUBSCRIPTION_OPTIONS.leaseMs]);
+  });
+
+  it('marks abandoned registrations failed after the TTL', async () => {
+    const { service, dataSource } = setup();
+    dataSource.query.mockResolvedValueOnce([{ id: 'a' }, { id: 'b' }]);
+    expect(await service.expireStaleRegistrations()).toBe(2);
+    const [sql, params] = dataSource.query.mock.calls[0] as unknown as [string, unknown[]];
+    expect(sql).toContain(`"status" = 'registering'`);
+    expect(params).toEqual([DEFAULT_SUBSCRIPTION_OPTIONS.registrationTtlMs]);
   });
 
   it('postpones on a Naver outage without counting an attempt and keeps the lease', async () => {
