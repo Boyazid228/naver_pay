@@ -4,6 +4,12 @@
 API `https://dev-pay.paygate.naver.com`, страница оплаты `https://test-m.pay.naver.com`.
 Код не меняется, меняются только переменные окружения.
 
+## 0. Без локального запуска: онлайн-демо на Render
+
+Render → сервис → **Environment** → добавь `NAVER_MOCK=false`, `NAVER_CLIENT_ID`,
+`NAVER_CLIENT_SECRET`, `NAVER_CHAIN_ID` → **Save, rebuild and deploy**. После деплоя на
+витрине значок **REAL Naver Pay**, дальше шаги 3–5. Чтобы вернуть мок, удали `NAVER_MOCK`.
+
 ## 1. Ключи (только локально)
 
 ```bash
