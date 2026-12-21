@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { Logger } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
 import { PaymentError } from '@payments/core';
 import type { Request, Response } from 'express';
@@ -50,5 +51,21 @@ describe('NaverReturnController', () => {
     await controller.handleReturn(req, res as unknown as Response);
 
     expect(res.redirect).toHaveBeenCalledWith(302, 'https://shop.example/naver/done?status=error&code=INVALID_SIGNATURE');
+  });
+
+  it('logs an unexpected error with its stack before redirecting', async () => {
+    const error = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    const { controller, res, req } = setup(
+      'https://shop.example/naver/done',
+      vi.fn(async () => {
+        throw new Error('connection terminated');
+      }),
+    );
+
+    await controller.handleReturn(req, res as unknown as Response);
+
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('paymentId=np-1'), expect.stringContaining('connection terminated'));
+    expect(res.redirect).toHaveBeenCalledWith(302, 'https://shop.example/naver/done?status=error&code=UNKNOWN');
+    error.mockRestore();
   });
 });

@@ -7,6 +7,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { PaymentEventEntity } from '../src/payments/payment-event.entity.js';
 import { PaymentEventsService } from '../src/payments/payment-events.service.js';
 import { PaymentEntity } from '../src/payments/payment.entity.js';
+import { NaverApiError } from '../../../packages/naver/src/client.js';
 import { NaverReturnService } from '../src/providers/naver/naver-return.service.js';
 import { fakeDataSource, InMemoryRepo } from './in-memory-db.js';
 
@@ -16,6 +17,8 @@ type Row = Record<string, unknown>;
 type NaverClientLike = NonNullable<ConstructorParameters<typeof NaverPaymentProvider>[1]>;
 
 const RESERVE_ID = 'reserve-1';
+/** What `createPayment` stored for the order (see `parseNaverReservationId`). */
+const RESERVATION_ID = `naver-rsv:${Date.now()}:AAAAAAAAAAA:${RESERVE_ID}`;
 const NAVER_PAYMENT_ID = '20261211NP0000000001';
 
 function approval(over: Record<string, unknown> = {}) {
@@ -40,7 +43,7 @@ function setup(opts: { amount?: number; currency?: string; status?: PaymentStatu
     id: 'pay-1',
     provider: 'naver',
     orderId: 'order-1',
-    providerPaymentId: RESERVE_ID,
+    providerPaymentId: RESERVATION_ID,
     status: opts.status ?? 'pending',
     statusChangedAt: new Date(0),
     amount: opts.amount ?? 15000,
@@ -174,12 +177,103 @@ describe('NaverReturnService.handleReturn', () => {
     expect(payments.rows[0]!.status).toBe('cancelled');
   });
 
-  it('finds the order by reserveId when the redirect has no orderId', async () => {
+  it('marks the payment failed on a failure redirect with the right reserveId', async () => {
     const { service, payments } = setup();
 
-    await service.handleReturn(`resultCode=OwnerAuthFail&reserveId=${RESERVE_ID}`);
+    await service.handleReturn(`resultCode=OwnerAuthFail&reserveId=${RESERVE_ID}&orderId=order-1`);
 
     expect(payments.rows[0]!.status).toBe('failed');
+  });
+
+  it('ignores a crafted approval parameter on a failure redirect', async () => {
+    const { service, payments, client } = setup();
+
+    await expect(
+      service.handleReturn('resultCode=UserCancel&orderId=order-1&approval=1&reserveId=junk'),
+    ).rejects.toMatchObject({ code: 'INVALID_SIGNATURE' });
+    await expect(service.handleReturn('resultCode=UserCancel&orderId=order-1&approval=1')).rejects.toMatchObject({
+      code: 'INVALID_SIGNATURE',
+    });
+
+    expect(client.approve).not.toHaveBeenCalled();
+    expect(payments.rows[0]).toMatchObject({ status: 'pending', providerPaymentId: RESERVATION_ID });
+  });
+
+  it('gives the same error for an unknown order and a wrong reserveId', async () => {
+    const { service } = setup();
+
+    const unknown = service.handleReturn(`resultCode=UserCancel&reserveId=${RESERVE_ID}&orderId=no-such-order`);
+    const noOrder = service.handleReturn(`resultCode=UserCancel&reserveId=${RESERVE_ID}`);
+
+    await expect(unknown).rejects.toMatchObject({ code: 'INVALID_SIGNATURE' });
+    await expect(noOrder).rejects.toMatchObject({ code: 'INVALID_SIGNATURE' });
+  });
+
+  it('cancels at Naver when the order was already cancelled before the buyer paid', async () => {
+    const { service, payments, client } = setup({ status: 'cancelled' });
+
+    const result = await service.handleReturn(success);
+
+    expect(result).toMatchObject({ reason: 'order_closed' });
+    expect(client.cancel).toHaveBeenCalledWith(
+      expect.objectContaining({ paymentId: NAVER_PAYMENT_ID, cancelAmount: 15000 }),
+      expect.any(String),
+    );
+    expect(payments.rows[0]).toMatchObject({ status: 'cancelled', providerPaymentId: NAVER_PAYMENT_ID });
+  });
+
+  it('cancels at Naver when the order is cancelled between the read and the status update', async () => {
+    const { service, payments, client } = setup();
+    // A merchant cancel commits after the service read the row as pending.
+    const read = payments.findOneBy.getMockImplementation()!;
+    payments.findOneBy.mockImplementationOnce(async (where) => {
+      const row = await read(where);
+      payments.rows[0]!.status = 'cancelled';
+      payments.rows[0]!.statusChangedAt = new Date();
+      return row;
+    });
+
+    const result = await service.handleReturn(success);
+
+    expect(result).toMatchObject({ reason: 'order_closed' });
+    expect(client.cancel).toHaveBeenCalledOnce();
+    expect(payments.rows[0]!.status).toBe('cancelled');
+  });
+
+  it('does not cancel a repeated return for a paid order', async () => {
+    const { service, client } = setup({ status: 'paid' });
+
+    await service.handleReturn(success);
+
+    expect(client.cancel).not.toHaveBeenCalled();
+  });
+
+  it('marks the order paid for the order Naver names when the URL claims another one', async () => {
+    const { service, payments } = setup();
+
+    await service.handleReturn(`resultCode=Success&paymentId=${NAVER_PAYMENT_ID}&orderId=order-2`);
+
+    expect(payments.rows[0]!.status).toBe('paid');
+  });
+
+  it('marks the payment failed when Naver declines the approval and history confirms the order', async () => {
+    const { service, payments, client } = setup({ approval: { admissionState: 'FAIL' } });
+    client.approve.mockRejectedValueOnce(new NaverApiError('PAYMENT_DECLINED', 'Fail', 'declined'));
+
+    const result = await service.handleReturn(success);
+
+    expect(result.outcome).toBe('applied');
+    expect(payments.rows[0]!.status).toBe('failed');
+  });
+
+  it('leaves the order alone when Naver declines and cannot confirm the order', async () => {
+    const { service, payments, client } = setup();
+    client.approve.mockRejectedValueOnce(new NaverApiError('PAYMENT_DECLINED', 'TimeExpired', 'expired'));
+    client.history.mockResolvedValueOnce([]);
+
+    await expect(service.handleReturn(success)).rejects.toMatchObject({ code: 'PAYMENT_DECLINED' });
+
+    expect(payments.rows[0]!.status).toBe('pending');
   });
 
   it('refuses an unpaid return whose reserveId does not match the order', async () => {

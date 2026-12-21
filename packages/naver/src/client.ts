@@ -132,6 +132,17 @@ export interface NaverHistoryByPaymentIdRequest {
   collectChainGroup?: number;
 }
 
+/** Request body for `POST /naverpay-partner/naverpay/payments/v2.3/list/history`. */
+export interface NaverHistoryByTimeRequest {
+  /** yyyyMMddHHmmss, KST. The window may be at most 31 days. */
+  startTime: string;
+  endTime: string;
+  approvalType?: 'ALL' | 'APPROVAL' | 'CANCEL';
+  pageNumber?: number;
+  rowsPerPage?: number;
+  collectChainGroup?: number;
+}
+
 export interface NaverHistoryListResponseBody {
   list: NaverPaymentDetail[];
   totalCount: number;
@@ -362,6 +373,11 @@ const PAYMENT_PAGE_HOSTS = {
   production: 'https://m.pay.naver.com',
 } as const;
 
+/**
+ * Fixed for every merchant: Naver's docs give the URL format as
+ * `https://{API 도메인}/naverpay-partner/naverpay/payments/{API 버전}/{API명}`.
+ * The merchant is identified by the client ID / chain ID headers, not by the path.
+ */
 const API_PREFIX = '/naverpay-partner/naverpay/payments';
 const DEFAULT_TIMEOUT_MS = 60_000;
 
@@ -498,6 +514,25 @@ export class NaverClient {
     return (body.list ?? []).find((r) => r.recurrentId === recurrentId);
   }
 
+  /**
+   * Approval and cancel records of all payments in a time window (`yyyyMMddHHmmss`, KST,
+   * at most 31 days), following every page.
+   */
+  async historyByTime(
+    startTime: string,
+    endTime: string,
+    approvalType: NaverHistoryByTimeRequest['approvalType'] = 'ALL',
+  ): Promise<NaverPaymentDetail[]> {
+    const records: NaverPaymentDetail[] = [];
+    for (let page = 1; ; page++) {
+      const body = await this.call<NaverHistoryListResponseBody>('/v2.3/list/history', {
+        json: { startTime, endTime, approvalType, pageNumber: page, rowsPerPage: 100 } satisfies NaverHistoryByTimeRequest,
+      });
+      records.push(...(body.list ?? []));
+      if (page >= (body.totalPageCount ?? 1)) return records;
+    }
+  }
+
   private pageHost(): string {
     return this.config.paymentPageBaseUrl ?? PAYMENT_PAGE_HOSTS[this.config.environment];
   }
@@ -550,6 +585,16 @@ export class NaverClient {
     try {
       envelope = (await res.json()) as Partial<NaverApiResponse<T>> & { code: string };
     } catch (err) {
+      // The timeout also covers reading the body. An abort or a dropped connection here means
+      // Naver may already have acted on the request, so it is retryable with the same key.
+      if (!(err instanceof SyntaxError)) {
+        throw new PaymentError(
+          'PROVIDER_UNAVAILABLE',
+          `Naver Pay response from ${path} could not be read: ${String(err)}`,
+          'naver',
+          { cause: err },
+        );
+      }
       if (res.status === 404) throw new PaymentError('NOT_FOUND', `Naver Pay returned 404 for ${path}`, 'naver');
       throw new PaymentError('UNKNOWN', `Naver Pay returned a non-JSON response (HTTP ${res.status})`, 'naver', {
         cause: err,

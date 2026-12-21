@@ -1,6 +1,13 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { PaymentError } from '@payments/core';
-import { NaverPaymentProvider, naverConfigFromEnv, type NaverConfig } from '@payments/naver';
+import {
+  NaverPaymentProvider,
+  naverConfigFromEnv,
+  naverReservationMatches,
+  parseNaverReservationId,
+  type NaverConfig,
+} from '@payments/naver';
 import { NaverClient, type NaverPaymentDetail } from '../src/client.js';
 import { mapReturnResultCode, summarizeNaverHistory } from '../src/status-map.js';
 
@@ -97,12 +104,16 @@ describe('createPayment', () => {
 
     expect(result).toMatchObject({
       provider: 'naver',
-      paymentId: 'R123',
       orderId: 'order-1',
       status: 'pending',
       amount: { amount: 15000, currency: 'KRW' },
       redirectUrl: 'https://test-m.pay.naver.com/payments/R123',
     });
+    expect(result.paymentId).toMatch(/^naver-rsv:\d+:[A-Za-z0-9_-]{11}:R123$/);
+    expect(parseNaverReservationId(result.paymentId)).toMatchObject({ reserveId: 'R123' });
+    expect(naverReservationMatches(result.paymentId, 'R123')).toBe(true);
+    expect(naverReservationMatches(result.paymentId, 'R999')).toBe(false);
+    expect(naverReservationMatches(result.paymentId, undefined)).toBe(false);
 
     const [call] = calls;
     expect(call!.url).toBe('https://dev-pay.paygate.naver.com/naverpay-partner/naverpay/payments/v2/reserve');
@@ -177,7 +188,7 @@ describe('createPayment', () => {
       productName: 'p',
       returnUrl: 'https://a.b/r',
     });
-    expect(res.paymentId).toBe('R9');
+    expect(parseNaverReservationId(res.paymentId)?.reserveId).toBe('R9');
   });
 });
 
@@ -203,18 +214,31 @@ describe('parseWebhook (returnUrl redirect)', () => {
     expect(event).toMatchObject({ paymentId: 'P1', orderId: 'order-1', status: 'paid' });
   });
 
-  it('refuses a return whose orderId does not match the approved payment', async () => {
+  it('reports an approved payment for the order Naver names, even if the URL claims another one', async () => {
     const { provider } = setup(ok({ paymentId: 'P1', detail: record({ merchantPayKey: 'order-1' }) }));
-    await expect(
-      provider.parseWebhook({ body: 'resultCode=Success&paymentId=P1&orderId=order-2', headers: {} }),
-    ).rejects.toMatchObject({ code: 'INVALID_SIGNATURE' });
+    const event = await provider.parseWebhook({ body: 'resultCode=Success&paymentId=P1&orderId=order-2', headers: {} });
+    expect(event).toMatchObject({ paymentId: 'P1', orderId: 'order-1', status: 'paid' });
+    expect(event.raw).toMatchObject({ claimedOrderId: 'order-2' });
   });
 
-  it('reports a declined approval as failed, not paid', async () => {
-    const { provider } = setup(fail('Fail'));
-    await expect(provider.parseWebhook({ body: 'resultCode=Success&paymentId=P1', headers: {} })).rejects.toMatchObject(
-      { code: 'PAYMENT_DECLINED' },
-    );
+  it('reports a declined approval as a failed event for the order in Naver history', async () => {
+    const { provider } = setup(fail('NotEnoughAccountBalance'), history(record({ admissionState: 'FAIL' })));
+    const event = await provider.parseWebhook({ body: 'resultCode=Success&paymentId=P1&orderId=order-1', headers: {} });
+    expect(event).toMatchObject({ paymentId: 'P1', orderId: 'order-1', status: 'failed' });
+    expect(event.raw).toMatchObject({ declined: { naverCode: 'NotEnoughAccountBalance' }, orderVerified: true });
+  });
+
+  it('marks a declined approval unverified when Naver history does not confirm the order', async () => {
+    const { provider } = setup(fail('TimeExpired'), history());
+    const event = await provider.parseWebhook({ body: 'resultCode=Success&paymentId=P1&orderId=order-9', headers: {} });
+    expect(event).toMatchObject({ orderId: 'order-9', status: 'failed' });
+    expect(event.raw).toMatchObject({ orderVerified: false, claimedOrderId: 'order-9' });
+  });
+
+  it('still throws when the approval outcome is unknown', async () => {
+    await expect(
+      setup(fail('AlreadyOnGoing')).provider.parseWebhook({ body: 'resultCode=Success&paymentId=P1', headers: {} }),
+    ).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
   });
 
   it('turns a user cancel or failure into an event without calling Naver', async () => {
@@ -224,6 +248,15 @@ describe('parseWebhook (returnUrl redirect)', () => {
       headers: {},
     });
     expect(cancelled).toMatchObject({ paymentId: 'R1', orderId: 'order-1', status: 'cancelled' });
+
+    // Query parameters stay under raw.redirect, so `&approval=1` can't look like an approval.
+    const crafted = await provider.parseWebhook({
+      body: 'resultCode=UserCancel&orderId=order-1&approval=1&reserveId=junk',
+      headers: {},
+    });
+    expect(crafted.raw).toEqual({
+      redirect: { resultCode: 'UserCancel', orderId: 'order-1', approval: '1', reserveId: 'junk' },
+    });
 
     const failed = await provider.parseWebhook({ body: '{"resultCode":"TimeExpired","reserveId":"R1"}', headers: {} });
     expect(failed.status).toBe('failed');
@@ -268,6 +301,42 @@ describe('getPayment', () => {
   });
 });
 
+describe('reservations that were never approved', () => {
+  const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000);
+  const reservation = (m: number, orderId = 'order-1') =>
+    `naver-rsv:${minutesAgo(m).getTime()}:${createHash('sha256').update(orderId).digest('base64url').slice(0, 11)}:R1`;
+
+  it('reports pending while the reservation can still be paid, without calling Naver', async () => {
+    const { provider, calls } = setup();
+    const res = await provider.getPayment(reservation(5));
+    expect(res).toMatchObject({ status: 'pending', amount: { amount: 0, currency: 'KRW' } });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('reports cancelled once the window has passed and Naver has no approval for the order', async () => {
+    const { provider, calls } = setup(history(record({ merchantPayKey: 'someone-else', paymentId: 'P9' })));
+    const res = await provider.getPayment(reservation(60));
+    expect(res.status).toBe('cancelled');
+    expect(calls[0]!.url).toMatch(/\/v2\.3\/list\/history$/);
+    expect(JSON.parse(calls[0]!.body)).toMatchObject({ approvalType: 'APPROVAL', rowsPerPage: 100 });
+    expect(JSON.parse(calls[0]!.body).startTime).toMatch(/^\d{14}$/);
+  });
+
+  it('finds an approval the host missed and returns it with the real paymentId', async () => {
+    const { provider } = setup(history(record({ paymentId: 'P1' })), history(record({ paymentId: 'P1' })));
+    const res = await provider.getPayment(reservation(60));
+    expect(res).toMatchObject({ paymentId: 'P1', orderId: 'order-1', status: 'paid', amount: { amount: 15000 } });
+  });
+
+  it('cancels an open reservation locally and refuses to refund it', async () => {
+    const { provider, calls } = setup();
+    const id = reservation(5);
+    expect(await provider.cancelPayment(id)).toMatchObject({ paymentId: id, status: 'cancelled' });
+    await expect(provider.refundPayment({ paymentId: id })).rejects.toMatchObject({ code: 'REFUND_NOT_ALLOWED' });
+    expect(calls).toHaveLength(0);
+  });
+});
+
 describe('cancelPayment / refundPayment', () => {
   it('cancels the full remaining amount', async () => {
     const { provider, calls } = setup(history(record({})), ok({ paymentId: 'P1', payHistId: 'h2' }));
@@ -293,7 +362,11 @@ describe('cancelPayment / refundPayment', () => {
       history(record({}), record({ admissionTypeCode: '04', totalPayAmount: 5000, taxScopeAmount: 5000, payHistId: 'h2' })),
       ok({ paymentId: 'P1', payHistId: 'h3' }),
     );
-    const res = await provider.refundPayment({ paymentId: 'P1', amount: { amount: 4000, currency: 'KRW' } });
+    const res = await provider.refundPayment({
+      paymentId: 'P1',
+      amount: { amount: 4000, currency: 'KRW' },
+      idempotencyKey: 'refund-1',
+    });
     expect(res.status).toBe('paid');
     const form = new URLSearchParams(calls[1]!.body);
     expect(form.get('cancelAmount')).toBe('4000');
@@ -303,11 +376,46 @@ describe('cancelPayment / refundPayment', () => {
   it('refuses to refund more than is left, or a fully cancelled payment', async () => {
     const left = setup(history(record({})));
     await expect(
-      left.provider.refundPayment({ paymentId: 'P1', amount: { amount: 20000, currency: 'KRW' } }),
+      left.provider.refundPayment({ paymentId: 'P1', amount: { amount: 20000, currency: 'KRW' }, idempotencyKey: 'r' }),
     ).rejects.toMatchObject({ code: 'REFUND_NOT_ALLOWED' });
 
     const done = setup(history(record({}), record({ admissionTypeCode: '03', payHistId: 'h2' })));
     await expect(done.provider.cancelPayment('P1')).rejects.toMatchObject({ code: 'ALREADY_CANCELLED' });
+  });
+
+  it('retries a timed-out partial refund with the same idempotency key', async () => {
+    // First try: Naver refunds 4000 but the response times out.
+    const { provider, calls } = setup(
+      history(record({})),
+      new DOMException('timed out', 'TimeoutError'),
+      // Retry: history already shows the 4000 refund; Naver replays its first answer (409).
+      history(record({}), record({ admissionTypeCode: '04', totalPayAmount: 4000, taxScopeAmount: 4000, payHistId: 'h2' })),
+      { status: 409, json: { code: 'Success', body: { paymentId: 'P1', payHistId: 'h2' } } },
+    );
+    const req = { paymentId: 'P1', amount: { amount: 4000, currency: 'KRW' }, idempotencyKey: 'refund-1' };
+    await expect(provider.refundPayment(req)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await provider.refundPayment(req);
+    expect(calls[3]!.headers['X-NaverPay-Idempotency-Key']).toBe(calls[1]!.headers['X-NaverPay-Idempotency-Key']);
+  });
+
+  it('refuses a partial refund without an idempotency key, without calling Naver', async () => {
+    const { provider, calls } = setup();
+    await expect(
+      provider.refundPayment({ paymentId: 'P1', amount: { amount: 4000, currency: 'KRW' } }),
+    ).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('allows a refund of the whole rest without a key', async () => {
+    const { provider } = setup(history(record({})), ok({ paymentId: 'P1', payHistId: 'h2' }));
+    expect((await provider.refundPayment({ paymentId: 'P1' })).status).toBe('refunded');
+  });
+
+  it('uses a different idempotency key for a different refund request', async () => {
+    const { provider, calls } = setup(history(record({})), ok({}), history(record({})), ok({}));
+    await provider.refundPayment({ paymentId: 'P1', amount: { amount: 1000, currency: 'KRW' }, idempotencyKey: 'a' });
+    await provider.refundPayment({ paymentId: 'P1', amount: { amount: 1000, currency: 'KRW' }, idempotencyKey: 'b' });
+    expect(calls[3]!.headers['X-NaverPay-Idempotency-Key']).not.toBe(calls[1]!.headers['X-NaverPay-Idempotency-Key']);
   });
 
   it('treats CancelNotComplete as accepted, as Naver asks', async () => {
@@ -315,6 +423,23 @@ describe('cancelPayment / refundPayment', () => {
       json: { code: 'CancelNotComplete', message: 'later', body: { paymentId: 'P1', payHistId: 'h2' } },
     });
     expect((await provider.cancelPayment('P1')).status).toBe('refunded');
+  });
+});
+
+describe('NaverClient', () => {
+  it('reports a timeout while reading the response body as retryable', async () => {
+    const fn = (async () =>
+      ({
+        status: 200,
+        json: () => Promise.reject(new DOMException('timed out', 'TimeoutError')),
+      }) as unknown as Response) as typeof fetch;
+    const client = new NaverClient(config, fn);
+    await expect(client.approve('P1')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE', retryable: true });
+  });
+
+  it('keeps UNKNOWN for a body that is not JSON', async () => {
+    const fn = (async () => new Response('<html>', { status: 200 })) as typeof fetch;
+    await expect(new NaverClient(config, fn).approve('P1')).rejects.toMatchObject({ code: 'UNKNOWN' });
   });
 });
 

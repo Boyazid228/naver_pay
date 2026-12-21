@@ -102,7 +102,7 @@ Scenarios:
 |---|---|---|
 | Payment page | Pay | `paid` |
 | Payment page | Cancel | `cancelled` (UserCancel) |
-| Payment page | Card declined at approval | apply returns `Fail` → order stays `pending`, never `paid` |
+| Payment page | Card declined at approval | apply returns `Fail`, Naver history confirms the order → `failed`, never `paid` |
 | Payment page | Amount tampering | approved amount ≠ order → auto `v1/cancel` + `failed` (`amount_mismatch`) |
 | Payment page | UnderAgeAmountLimit / TimeExpired | `failed` |
 | Registration page | Register twice with the same plan code | `DataExist` → subscription `failed` |

@@ -50,8 +50,16 @@ export function parseReturnParams(body: string): URLSearchParams {
       throw new PaymentError('INVALID_REQUEST', 'Naver return body is not valid JSON', 'naver');
     }
   }
-  const query = text.includes('?') ? text.slice(text.indexOf('?') + 1) : text;
-  return new URLSearchParams(query);
+  // Only strip a leading URL or `?`: a `?` inside a parameter value (e.g. a
+  // resultMessage) is valid and must not cut the query string.
+  if (/^https?:\/\//i.test(text)) {
+    try {
+      return new URL(text).searchParams;
+    } catch {
+      throw new PaymentError('INVALID_REQUEST', 'Naver return URL is not valid', 'naver');
+    }
+  }
+  return new URLSearchParams(text.startsWith('?') ? text.slice(1) : text);
 }
 
 /** `yyyyMMddHHmmss` in KST (GMT+9) → Date. */

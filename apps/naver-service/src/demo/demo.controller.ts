@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Body, Controller, Get, HttpCode, Inject, Logger, NotFoundException, Param, ParseUUIDPipe, Post, type OnApplicationBootstrap } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -5,7 +6,7 @@ import { PaymentError, ProviderRegistry, isPaymentError, type PaymentResult } fr
 import { Type } from 'class-transformer';
 import { IsInt, IsOptional, IsPositive, IsString, MaxLength } from 'class-validator';
 import { DataSource, IsNull, Not, type Repository } from 'typeorm';
-import { naverConfigFromEnv } from '@payments/naver';
+import { naverConfigFromEnv, type NaverRefundRequest } from '@payments/naver';
 import { PaymentEventEntity } from '../payments/payment-event.entity.js';
 import { PaymentEventsService } from '../payments/payment-events.service.js';
 import { PaymentEntity } from '../payments/payment.entity.js';
@@ -27,6 +28,15 @@ export class RefundDto {
   @IsString()
   @MaxLength(256)
   reason?: string;
+
+  /**
+   * One key per refund the user asked for; send the same key again to retry it.
+   * Required by the adapter for a partial refund. Generated when missing.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  idempotencyKey?: string;
 }
 
 /**
@@ -131,11 +141,13 @@ export class DemoController implements OnApplicationBootstrap {
     let result: PaymentResult;
     let source: 'api' | 'reconcile' = 'api';
     try {
-      result = await naver.refundPayment({
+      const request: NaverRefundRequest = {
         paymentId: payment.providerPaymentId,
         ...(dto.amount ? { amount: { amount: dto.amount, currency: 'KRW' } } : {}),
         reason: dto.reason ?? 'demo refund',
-      });
+        idempotencyKey: dto.idempotencyKey ?? randomUUID(),
+      };
+      result = await naver.refundPayment(request);
     } catch (err) {
       // E.g. the first refund timed out but Naver did it: take Naver's state as the truth.
       if (!isPaymentError(err) || err.code !== 'ALREADY_CANCELLED') this.explainMockReset(err);
