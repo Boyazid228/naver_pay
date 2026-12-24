@@ -1,7 +1,20 @@
 # Naver Pay integration + mock Naver Pay
 
+### ▶ [Open the live demo: naver-pay.onrender.com](https://naver-pay.onrender.com)
+
+Free hosting: the first request can take about a minute.
+
 Our Naver Pay integration as a standalone, runnable app, plus a **mock Naver Pay server** so the
-whole flow can be shown and tested before Naver issues sandbox keys.
+whole flow can be shown and tested without Naver keys. With sandbox keys the same code talks to the
+real Naver Pay sandbox.
+
+![Demo shop: one-time payment, subscription, payment list](docs/images/demo-shop.png)
+
+Contents: [Demo pages](#demo-pages) · [What I built](#what-i-built) · [Status](#status) ·
+[Quick start](#quick-start-one-command) · [Online demo](#online-demo-render-free) · [Layout](#layout) ·
+[Mock vs real](#mock-vs-real-naver-pay)
+
+## What it does
 
 - **One-time payments** (결제형): `v2/reserve` → Naver Pay page → `returnUrl` → `v2.2/apply/payment`,
   with a check that the approved amount equals the stored order amount (mismatch → auto-cancel).
@@ -12,6 +25,73 @@ whole flow can be shown and tested before Naver issues sandbox keys.
   (`InvalidRecurrentId`), cancel via `recurrent/expire/v1/request`.
 - Every Naver call sends a deterministic `X-NaverPay-Idempotency-Key`, so a retry after a timeout
   never charges twice.
+
+## Demo pages
+
+The pages are in Korean, like the real Naver Pay checkout.
+
+| Page | Address | What you can do there |
+|---|---|---|
+| Demo shop | `/` | Pay once (①), subscribe (②), refund in full or in part, look a payment up at Naver, see its status history, jump to the next billing date, cancel a subscription, reset the demo |
+| Payment page (mock) | `/payments/{reserveId}` on the mock | Pay, cancel, or pick a failure: card declined, amount tampering, under-age limit, time expired |
+| Subscription page (mock) | `/payments/recurrent/{reserveId}` on the mock | Register or cancel the recurring payment |
+| Result page | `/result.html` | Where the buyer lands after Naver: paid, cancelled, failed (with the reason) |
+| Mock dashboard | `/__mock` on the mock | Inject faults, decline the next charge, cancel as the user, read the API log with idempotency keys |
+
+The mock runs on `localhost:4010` with Docker Compose and under `/naver-mock` in the online demo.
+With real sandbox keys, Naver's own pages replace the two mock pages and there is no dashboard.
+
+| Payment page | Subscription page | Result page |
+|---|---|---|
+| ![Mock payment page](docs/images/pay-page.png) | ![Mock subscription page](docs/images/subscription-page.png) | ![Result page](docs/images/result-page.png) |
+
+<details>
+<summary>Mock dashboard</summary>
+
+![Mock dashboard: fault injection, registrations, payments, API log](docs/images/mock-dashboard.png)
+
+</details>
+
+A step-by-step walkthrough (in Russian) is in [docs/DEMO_SCRIPT.ru.md](docs/DEMO_SCRIPT.ru.md).
+
+## What I built
+
+I'm [Boyazid](https://github.com/Boyazid228), on the Naver side of a team payments service
+([Sirojiddin96/payments](https://github.com/Sirojiddin96/payments), private) that supports Google Pay
+and Naver Pay. This repository is a standalone copy of my Naver part, plus a demo around it.
+
+**In the team service** (merged into `develop`):
+
+| Part | What it covers | PR | Here |
+|---|---|---|---|
+| One-time payments | Reserve, approve, look up, cancel, full and partial refund on Naver's side; error mapping; idempotency keys | [#64](https://github.com/Sirojiddin96/payments/pull/64) | `packages/naver` |
+| Buyer return and amount check | `GET /webhooks/naver`; an approved amount that differs from the order is cancelled automatically | [#66](https://github.com/Sirojiddin96/payments/pull/66) | `providers/naver` |
+| Subscriptions | Registration, scheduled charges, retries, cancellation, and their tables | [#68](https://github.com/Sirojiddin96/payments/pull/68), [#93](https://github.com/Sirojiddin96/payments/pull/93) | `packages/naver`, `providers/naver/subscriptions` |
+| Metrics, tracing and alerts | OpenTelemetry, Grafana dashboard, alert rules, runbook | [#65](https://github.com/Sirojiddin96/payments/pull/65) | not included |
+| Logs and error tracking | Structured logs with request IDs, Sentry | [#67](https://github.com/Sirojiddin96/payments/pull/67) | not included |
+
+**Only in this repository:** the mock Naver Pay server, the demo shop and result pages, the
+end-to-end check (`scripts/smoke.mjs`), and the Docker Compose and Render setup.
+
+**Not my work:**
+
+- [yusufjonc07](https://github.com/yusufjonc07): payment status rules and the event history used here
+  (`payment-status.ts`, `payment-events.service.ts`), and the first version of the Naver response types
+  that my client builds on. In the team service, also the shared cancel/refund API and the background
+  check of stuck payments. The refund button in this demo uses a demo-only route instead.
+- The shared payment contract (`packages/core`) and the base of `apps/naver-service` come from the
+  team repository.
+- The Google Pay integration is the Google team's work and is not in this repository.
+
+## Status
+
+| Flow | Mock | Real Naver Pay sandbox |
+|---|---|---|
+| One-time payment, lookup, full and partial refund | works | works (checked 2026-12-21) |
+| Subscription registration and cancellation | works | works (checked 2026-12-21) |
+| Subscription charge | works | blocked: Naver answers `InvalidRecurrentPayMerchant`; recurring charges seem to need enabling for our test merchant on Naver's side |
+
+Not tested with production keys or real money.
 
 ## Quick start (one command)
 
@@ -74,7 +154,8 @@ pnpm test                                    # unit tests (no DB needed)
 | `apps/naver-service` | NestJS + TypeORM + Postgres service: `POST /payments`, `GET /webhooks/naver` (returnUrl + amount check), `/naver/subscriptions`, scheduler, demo page |
 | `apps/naver-mock` | Mock Naver Pay: partner API, payment / registration pages, `/__mock` dashboard. No dependencies |
 | `scripts/smoke.mjs` | End-to-end check of every demo scenario |
-| `docs/DEMO_SCRIPT.ru.md` | Step-by-step demo script |
+| `docs/DEMO_SCRIPT.ru.md` | Step-by-step demo script (Russian) |
+| `docs/SANDBOX_CHECK.ru.md` | How to check the flows on the real Naver Pay sandbox (Russian) |
 
 ## Mock vs real Naver Pay
 
