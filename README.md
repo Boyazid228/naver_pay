@@ -1,10 +1,12 @@
 # Naver Pay integration + mock Naver Pay
 
+### ▶ [Open the live demo: naver-pay.onrender.com](https://naver-pay.onrender.com)
+
+Free hosting: the first request can take about a minute.
+
 Our Naver Pay integration as a standalone, runnable app, plus a **mock Naver Pay server** so the
 whole flow can be shown and tested without Naver keys. With sandbox keys the same code talks to the
 real Naver Pay sandbox.
-
-**Online demo:** https://naver-pay.onrender.com (free hosting: the first request can take about a minute)
 
 ![Demo shop: one-time payment, subscription, payment list](docs/images/demo-shop.png)
 
