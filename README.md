@@ -73,14 +73,14 @@ and Naver Pay. This repository is a standalone copy of my Naver part, plus a dem
 **Only in this repository:** the mock Naver Pay server, the demo shop and result pages, the
 end-to-end check (`scripts/smoke.mjs`), and the Docker Compose and Render setup.
 
-**Built by teammates:**
+**Not my work:**
 
-- [Sirojiddin96](https://github.com/Sirojiddin96) (tech lead): the shared payment contract
-  (`packages/core`) and the original service scaffold that `apps/naver-service` is based on.
 - [yusufjonc07](https://github.com/yusufjonc07): payment status rules and the event history used here
   (`payment-status.ts`, `payment-events.service.ts`), and the first version of the Naver response types
   that my client builds on. In the team service, also the shared cancel/refund API and the background
   check of stuck payments. The refund button in this demo uses a demo-only route instead.
+- The shared payment contract (`packages/core`) and the base of `apps/naver-service` come from the
+  team repository.
 - The Google Pay integration is the Google team's work and is not in this repository.
 
 ## Status
